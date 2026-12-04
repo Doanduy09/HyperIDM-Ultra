@@ -2837,13 +2837,22 @@
 
     async function queueGrabbedLinks() {
       const urls = Array.from(document.querySelectorAll('#grabberResults .grabber-chk:checked')).map(el => el.value).filter(Boolean);
+      const st = document.getElementById('grabberStatus');
       if (urls.length === 0) return;
-      await apiFetch('/api/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: urls.join('\n'), maxConnections: 64, saveDir: defaultSaveDir })
-      });
-      closeModal('grabberModalBackdrop');
+      try {
+        const res = await apiFetch('/api/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: urls.join('\n'), maxConnections: 64, saveDir: defaultSaveDir })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.error) {
+          throw new Error(data.error || `Không thể thêm vào hàng đợi (HTTP ${res.status})`);
+        }
+        closeModal('grabberModalBackdrop');
+      } catch (err) {
+        if (st) st.textContent = '❌ ' + (err.message || 'Lỗi thêm vào hàng đợi');
+      }
     }
 
     function openZipPreviewModal(prefillUrl = '') {

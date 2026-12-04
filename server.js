@@ -308,6 +308,7 @@ async function loadHistory() {
           job.error = item.error || null;
           job.status = ['downloading', 'probing', 'resolving', 'muxing'].includes(item.status) ? 'paused' : (item.status || 'paused');
           job.totalBytes = item.totalBytes || 0;
+          job.probeTotalBytes = item.probeTotalBytes || 0;
           job.downloadedBytes = item.downloadedBytes || 0;
           job.acceptRanges = Boolean(item.acceptRanges);
           job.etag = item.etag || '';
@@ -317,7 +318,8 @@ async function loadHistory() {
           job.stealCount = item.stealCount || 0;
           job.recycleCount = item.recycleCount || 0;
           const hasDiskJournal = Boolean(job.stateFilePath && (fs.existsSync(job.stateFilePath) || fs.existsSync(`${job.stateFilePath}.tmp`)));
-          job.segments = (!item.segmentsSummarized && !hasDiskJournal && Array.isArray(item.segments)) ? item.segments : [];
+          const legacySummarized = item.segmentsSummarized === undefined && Array.isArray(item.segments) && item.segments.length === 64;
+          job.segments = (!item.segmentsSummarized && !legacySummarized && !hasDiskJournal && Array.isArray(item.segments)) ? item.segments : [];
           job._journalLoaded = false;
           attachJobEvents(job);
           idmFeatures.attachIdmFeatures(job, {
@@ -1131,20 +1133,33 @@ const server = http.createServer(async (req, res) => {
       const deleteFile = Boolean(body.deleteFile);
       const moveToTrash = body.moveToTrash !== false;
       let deletedCount = 0;
+      const failed = [];
       for (const id of uniqueIds) {
         const job = jobs.get(id);
         if (!job) continue;
-        recordDeletedJob(job);
-        batchQueue.remove(job);
-        speedLimiter.setJobLimit(id, 0);
-        await job.cancel(deleteFile, { moveToTrashFn: (deleteFile && moveToTrash) ? moveFilesToRecycleBin : null });
-        jobs.delete(id);
-        deletedCount++;
+        try {
+          await job.cancel(deleteFile, { moveToTrashFn: (deleteFile && moveToTrash) ? moveFilesToRecycleBin : null });
+          recordDeletedJob(job);
+          batchQueue.remove(job);
+          speedLimiter.setJobLimit(id, 0);
+          jobs.delete(id);
+          deletedCount++;
+        } catch (err) {
+          failed.push({ id, fileName: job.fileName || '', error: err.message || 'Không thể xóa tệp an toàn vào Thùng rác' });
+        }
       }
-      saveDeletedItemsRegistry().catch(() => {});
+      if (deletedCount > 0) saveDeletedItemsRegistry().catch(() => {});
       broadcastState();
       scheduleSaveHistory();
-      return sendJson(res, 200, { ok: true, deletedCount, deleteFile, moveToTrash }, req);
+      const statusCode = (deletedCount === 0 && failed.length > 0) ? 500 : 200;
+      return sendJson(res, statusCode, {
+        ok: failed.length === 0,
+        deletedCount,
+        failedCount: failed.length,
+        failed,
+        deleteFile,
+        moveToTrash
+      }, req);
     } catch (e) {
       return sendJson(res, 400, { error: e.message }, req);
     }
@@ -1305,6 +1320,8 @@ const server = http.createServer(async (req, res) => {
     try {
       await job.cancel(deleteFile, { moveToTrashFn: (deleteFile && moveToTrash) ? moveFilesToRecycleBin : null });
     } catch (e) {
+      broadcastState();
+      scheduleSaveHistory();
       return sendJson(res, 500, { error: e.message || 'Không thể xóa tệp an toàn vào Thùng rác' }, req);
     }
     recordDeletedJob(job);

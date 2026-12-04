@@ -703,7 +703,7 @@ test('P1 hardening: cancel never permanent-deletes on Recycle Bin failure, pause
   // 5) Cross-origin redirect (portA -> portB) strips Cookie & Authorization
   let seenAtB = null;
   const srvB = http.createServer((req, res) => {
-    seenAtB = { cookie: req.headers['cookie'], auth: req.headers['authorization'] };
+    seenAtB = { cookie: req.headers['cookie'], auth: req.headers['authorization'], referer: req.headers['referer'] };
     res.writeHead(206, { 'Content-Length': 1, 'Content-Range': 'bytes 0-0/1024', 'ETag': '"b1"' });
     res.end('X');
   });
@@ -737,16 +737,204 @@ test('P1 hardening: cancel never permanent-deletes on Recycle Bin failure, pause
       url: `http://127.0.0.1:${portA}/start.bin`,
       saveDir: dir,
       fileName: 'redir.bin',
-      headers: { Cookie: 'session=TOPSECRET', Authorization: 'Bearer SECRET_TOK' }
+      headers: {
+        Cookie: 'session=TOPSECRET',
+        Authorization: 'Bearer SECRET_TOK',
+        Referer: `http://127.0.0.1:${portA}/private/page?token=SECRET_REF`
+      }
     });
     const meta = await redirJob._probeUrl(redirJob.url);
     assert.equal(meta.finalUrl, `http://127.0.0.1:${portB}/target.bin`);
     assert.equal(seenAtB.cookie, undefined, 'Cookie must be stripped on cross-origin redirect');
     assert.equal(seenAtB.auth, undefined, 'Authorization must be stripped on cross-origin redirect');
+    assert.equal(seenAtB.referer, `http://127.0.0.1:${portA}/`, 'Cross-origin redirect Referer must strip path/query');
   } finally {
     await new Promise(r => badRangeSrv.close(r));
     await new Promise(r => srvA.close(r));
     await new Promise(r => srvB.close(r));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('Red-team Round 2: non-range reset, legacy 64-bucket history drop, capped 206 Content-Range + expectedEnd, Recycle Bin preserves job', async () => {
+  const dir = makeTempDir('duytai-r2-');
+
+  // 1) Non-range resume MUST reset offset & file to 0 instead of writing byte 0 at stale non-zero offset
+  const nrPayload = makePayload(384 * 1024);
+  const nrExpectedSha = crypto.createHash('sha256').update(nrPayload).digest('hex');
+  let nrAttempts = 0;
+  const nrSrv = http.createServer((req, res) => {
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'Content-Length': nrPayload.length, 'Accept-Ranges': 'none' });
+      return res.end();
+    }
+    nrAttempts++;
+    res.writeHead(200, { 'Content-Length': nrPayload.length, 'Accept-Ranges': 'none' });
+    if (nrAttempts === 1) {
+      // Simulate mid-stream drop after 128KB so worker retries without Range
+      res.write(nrPayload.subarray(0, 128 * 1024));
+      setTimeout(() => res.destroy(), 20);
+      return;
+    }
+    res.end(nrPayload);
+  });
+  await new Promise(r => nrSrv.listen(0, '127.0.0.1', r));
+  const nrPort = nrSrv.address().port;
+
+  // 2) Capped maxBytesLimit server (512KB total on server, client caps to 256KB)
+  const capPayload = makePayload(512 * 1024);
+  const capLimit = 256 * 1024;
+  const capSrv = await startRangeServer(capPayload);
+
+  // 3) Legacy 64-bucket history reload via real server.js
+  const histDataDir = path.join(dir, 'srv-data');
+  fs.mkdirSync(histDataDir, { recursive: true });
+  const histFile = path.join(histDataDir, 'jobs-history.json');
+  const tokenFile = path.join(histDataDir, 'auth.token');
+  const legacySegments = Array.from({ length: 64 }, (_, i) => ({
+    id: i, start: i * 1024, current: i * 1024 + 512, end: (i + 1) * 1024 - 1, status: 'pending'
+  }));
+  fs.writeFileSync(histFile, JSON.stringify([{
+    id: 'legacy-64-job',
+    url: 'http://127.0.0.1:1/legacy.bin',
+    fileName: 'legacy.bin',
+    filePath: path.join(dir, 'legacy.bin'),
+    saveDir: dir,
+    status: 'paused',
+    totalBytes: 64 * 1024,
+    downloadedBytes: 32 * 1024,
+    acceptRanges: true,
+    segments: legacySegments
+  }]), 'utf8');
+  const srvPort = await getFreePort();
+  const serverProc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: {
+      ...process.env,
+      HYPER_IDM_PORT: String(srvPort),
+      DUYTAI_DATA_DIR: histDataDir,
+      HYPER_IDM_HISTORY_FILE: histFile,
+      DUYTAI_TOKEN_FILE: tokenFile
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try {
+    // 1a) Non-range resume starting from pre-existing stale partial state + mid-stream retry
+    const nrFile = path.join(dir, 'norange_resume.bin');
+    await fsp.writeFile(nrFile, Buffer.alloc(nrPayload.length + 4096, 0xAA));
+    const nrJob = new DownloadJob({
+      id: 'nr-reset-1',
+      url: `http://127.0.0.1:${nrPort}/norange_resume.bin`,
+      saveDir: dir,
+      fileName: 'norange_resume.bin',
+      maxConnections: 4
+    });
+    nrJob.filePath = nrFile;
+    nrJob.totalBytes = nrPayload.length;
+    nrJob.acceptRanges = false;
+    nrJob.downloadedBytes = 100 * 1024;
+    nrJob.segments = [{
+      id: 0, start: 0, current: 100 * 1024, committed: 100 * 1024, end: nrPayload.length - 1,
+      status: 'pending', speedBps: 0, ip: '', retries: 0, bytesInWindow: 0
+    }];
+    const nrTerm = waitForJobTerminal(nrJob);
+    nrJob.start();
+    const nrSt = await nrTerm;
+    assert.equal(nrSt, 'completed');
+    assert.ok(nrAttempts >= 2, 'Expected retry after mid-stream non-range drop');
+    const nrActual = await fsp.readFile(nrFile);
+    assert.equal(nrActual.length, nrPayload.length);
+    assert.equal(crypto.createHash('sha256').update(nrActual).digest('hex'), nrExpectedSha);
+
+    // Also verify non-range journal is rejected by _tryLoadStateJournal()
+    const nrJournalPath = `${nrFile}.hyper.json`;
+    await fsp.writeFile(nrJournalPath, JSON.stringify({
+      id: 'nr-j-1', totalBytes: nrPayload.length, acceptRanges: false,
+      segments: [{ id: 0, start: 0, current: 4096, committed: 4096, end: nrPayload.length - 1, status: 'pending' }]
+    }));
+    const nrJournalJob = new DownloadJob({ id: 'nr-j-1', url: `http://127.0.0.1:${nrPort}/norange_resume.bin`, saveDir: dir, fileName: 'norange_resume.bin' });
+    nrJournalJob.filePath = nrFile;
+    nrJournalJob.stateFilePath = nrJournalPath;
+    assert.equal(await nrJournalJob._tryLoadStateJournal(), false);
+
+    // 2) Capped maxBytesLimit compares 206 total against uncapped probeTotalBytes AND enforces expectedEnd
+    const capJob = new DownloadJob({
+      id: 'cap-206-1',
+      url: capSrv.url,
+      saveDir: dir,
+      fileName: 'capped.bin',
+      maxConnections: 2,
+      maxBytesLimit: capLimit
+    });
+    const capTerm = waitForJobTerminal(capJob);
+    capJob.start();
+    const capSt = await capTerm;
+    assert.equal(capSt, 'completed');
+    assert.equal(capJob.probeTotalBytes, capPayload.length);
+    assert.equal(capJob.totalBytes, capLimit);
+    const capActual = await fsp.readFile(path.join(dir, 'capped.bin'));
+    assert.equal(capActual.length, capLimit);
+    assert.equal(
+      crypto.createHash('sha256').update(capActual).digest('hex'),
+      crypto.createHash('sha256').update(capPayload.subarray(0, capLimit)).digest('hex')
+    );
+    assert.equal(capJob._validate206ContentRange(`bytes 0-${capLimit - 1}/${capPayload.length}`, 0, capLimit - 1), true);
+    assert.equal(capJob._validate206ContentRange(`bytes 0-${capLimit - 2}/${capPayload.length}`, 0, capLimit - 1), false, 'Mismatched expectedEnd must be rejected');
+
+    // 3) Recycle Bin failure in cancel() preserves job status (not canceled) and keeps file + journal intact
+    const keepFile = path.join(dir, 'keepme.bin');
+    const keepJournal = `${keepFile}.hyper.json`;
+    fs.writeFileSync(keepFile, 'KEEP_BYTES', 'utf8');
+    fs.writeFileSync(keepJournal, '{"ok":true}', 'utf8');
+    const keepJob = new DownloadJob({
+      id: 'keep-on-trash-err',
+      url: 'https://93.184.216.34/keepme.bin',
+      saveDir: dir,
+      fileName: 'keepme.bin'
+    });
+    keepJob.filePath = keepFile;
+    keepJob.stateFilePath = keepJournal;
+    keepJob.status = 'downloading';
+    await assert.rejects(
+      () => keepJob.cancel(true, { moveToTrashFn: async () => { throw new Error('Shell trash busy'); } }),
+      /Shell trash busy/
+    );
+    assert.equal(keepJob.status, 'paused', 'Active job must transition to paused (not canceled) when Recycle Bin fails');
+    assert.equal(fs.existsSync(keepFile), true);
+    assert.equal(fs.existsSync(keepJournal), true);
+
+    // 4) Legacy 64-bucket history entry without segmentsSummarized must drop segments on loadHistory
+    let token = '';
+    let checkedLegacy = false;
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(tokenFile)) {
+        token = fs.readFileSync(tokenFile, 'utf8').trim();
+        if (token) {
+          let ping = null;
+          try {
+            ping = await fetch(`http://127.0.0.1:${srvPort}/api/jobs`, { headers: { 'X-Duytai-Token': token } });
+          } catch {}
+          if (ping && ping.status === 200) {
+            const payload = await ping.json();
+            const list = Array.isArray(payload.jobs) ? payload.jobs : [];
+            const legacy = list.find(j => j.id === 'legacy-64-job');
+            assert.ok(legacy, 'Expected legacy-64-job to load');
+            assert.equal(legacy.segments.length, 0, 'Legacy 64-bucket history without segmentsSummarized must drop segments');
+            checkedLegacy = true;
+            break;
+          }
+        }
+      }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(checkedLegacy, true, 'Legacy 64-bucket assertion must have executed');
+    assert.ok(token.length >= 32, 'Expected test server token');
+  } finally {
+    serverProc.kill();
+    await new Promise(r => serverProc.once('exit', r));
+    await new Promise(r => nrSrv.close(r));
+    await capSrv.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

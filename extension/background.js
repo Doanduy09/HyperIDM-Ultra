@@ -72,18 +72,22 @@ async function buildHeaders(url, referrer, cookieStoreId) {
   };
   let targetParsed = null;
   try { targetParsed = new URL(url); } catch (_) {}
-  let refOrigin = '';
+  let refParsed = null;
   if (referrer) {
-    headers.Referer = referrer;
-    try {
-      refOrigin = new URL(referrer).origin;
+    try { refParsed = new URL(referrer); } catch (_) {}
+  }
+  const refOrigin = refParsed ? refParsed.origin : '';
+  const crossOriginNav = Boolean(targetParsed && refOrigin && refOrigin !== targetParsed.origin);
+  if (refParsed && /^https?:$/i.test(refParsed.protocol)) {
+    const isDowngrade = Boolean(targetParsed && refParsed.protocol === 'https:' && targetParsed.protocol === 'http:');
+    if (!isDowngrade) {
+      headers.Referer = crossOriginNav ? `${refOrigin}/` : referrer;
       headers.Origin = refOrigin;
-    } catch (_) {}
+    }
   } else if (targetParsed) {
     headers.Referer = `${targetParsed.protocol}//${targetParsed.host}/`;
     headers.Origin = targetParsed.origin;
   }
-  const crossOriginNav = Boolean(targetParsed && refOrigin && refOrigin !== targetParsed.origin);
   try {
     const query = { url };
     if (cookieStoreId) query.storeId = cookieStoreId;
@@ -322,8 +326,13 @@ chrome.downloads.onCreated.addListener(async item => {
 
   let effectiveReferrer = item.referrer || '';
   try {
-    if (origUrl && item.finalUrl && new URL(origUrl).origin !== new URL(item.finalUrl).origin) {
-      effectiveReferrer = origUrl;
+    if (origUrl && item.finalUrl) {
+      const origParsed = new URL(origUrl);
+      const finalParsed = new URL(item.finalUrl);
+      if (origParsed.origin !== finalParsed.origin) {
+        const isDowngrade = origParsed.protocol === 'https:' && finalParsed.protocol === 'http:';
+        effectiveReferrer = isDowngrade ? '' : `${origParsed.origin}/`;
+      }
     }
   } catch (_) {}
 

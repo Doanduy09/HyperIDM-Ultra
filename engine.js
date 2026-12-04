@@ -433,6 +433,18 @@ function stripCrossOriginSensitiveHeaders(headers, fromOrigin, toUrl) {
       const low = k.toLowerCase();
       if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization') {
         delete out[k];
+      } else if (low === 'referer') {
+        try {
+          const rp = new URL(String(out[k] || ''));
+          const tp = new URL(String(toUrl || ''));
+          if (rp.protocol === 'https:' && tp.protocol === 'http:') {
+            delete out[k];
+          } else {
+            out[k] = `${rp.origin}/`;
+          }
+        } catch {
+          delete out[k];
+        }
       }
     }
   }
@@ -468,6 +480,7 @@ class DownloadJob extends EventEmitter {
     this.resolverType = 'direct'; // direct | ipsw | youtube
     this.error = null;
     this.totalBytes = 0;
+    this.probeTotalBytes = 0;
     this.downloadedBytes = 0;
     this.acceptRanges = false;
     this.etag = '';
@@ -543,6 +556,7 @@ class DownloadJob extends EventEmitter {
       status: this.status,
       error: this.error,
       totalBytes: this.totalBytes,
+      probeTotalBytes: this.probeTotalBytes,
       downloadedBytes: this.downloadedBytes,
       progress,
       maxConnections: this.maxConnections,
@@ -695,6 +709,7 @@ class DownloadJob extends EventEmitter {
             await this._resolveCdnPool(this.finalUrl);
           }
         } catch {}
+        this.probeTotalBytes = meta.totalBytes || 0;
         this.totalBytes = this.maxBytesLimit > 0 ? Math.min(meta.totalBytes, this.maxBytesLimit) : meta.totalBytes;
         this.acceptRanges = meta.acceptRanges;
         this.etag = meta.etag;
@@ -746,7 +761,17 @@ class DownloadJob extends EventEmitter {
         return;
       }
 
-      await this._openAndPreallocateTargetFile();
+      let truncateExisting = false;
+      if (!this.acceptRanges) {
+        const hasPartialNonRange = this.downloadedBytes > 0 ||
+          this.segments.some(s => (s.current || 0) > 0 || (s.committed || 0) > 0 || s.start > 0);
+        if (hasPartialNonRange || this.segments.length !== 1) {
+          this._initializeSegments();
+          truncateExisting = true;
+        }
+      }
+
+      await this._openAndPreallocateTargetFile(truncateExisting);
 
       this.status = 'downloading';
       this._globalPendingWriteBytes = 0;
@@ -1253,7 +1278,17 @@ class DownloadJob extends EventEmitter {
         return;
       }
 
-      await this._openAndPreallocateTargetFile();
+      let truncateExisting = false;
+      if (!this.acceptRanges) {
+        const hasPartialNonRange = this.downloadedBytes > 0 ||
+          this.segments.some(s => (s.current || 0) > 0 || (s.committed || 0) > 0 || s.start > 0);
+        if (hasPartialNonRange || this.segments.length !== 1) {
+          this._initializeSegments();
+          truncateExisting = true;
+        }
+      }
+
+      await this._openAndPreallocateTargetFile(truncateExisting);
       if (this._ytRunToken !== runToken || this.status === 'paused' || this.status === 'canceled') {
         await this._cleanupHandles();
         return;
@@ -1512,6 +1547,7 @@ class DownloadJob extends EventEmitter {
     this.finalUrl = this.url;
     this.downloadedBytes = 0;
     this.totalBytes = 0;
+    this.probeTotalBytes = 0;
     this.acceptRanges = false;
     this.startTime = 0;
     this.endTime = 0;
@@ -1547,14 +1583,30 @@ class DownloadJob extends EventEmitter {
   }
 
   async cancel(deleteFile = true, options = {}) {
-    this.status = 'canceled';
+    const prevStatus = this.status;
+    const wasActive = ['downloading', 'probing', 'resolving', 'muxing'].includes(prevStatus);
+    const hasCustomTrash = Boolean(deleteFile && options && typeof options.moveToTrashFn === 'function');
+    if (wasActive) {
+      this.status = 'paused';
+      if (this.startTime) {
+        this.elapsedMs += Date.now() - this.startTime;
+        this.startTime = 0;
+      }
+    }
     this.currentSpeedBps = 0;
     this._speedWindow = [];
     this._etaSpeedEwma = 0;
     this.etaSeconds = null;
     this._activeHedges = 0;
-    await this._abortYoutubeSubJobs(false);
+    if (hasCustomTrash && this._ytSubJobs && this._ytSubJobs.length > 0) {
+      await Promise.all(this._ytSubJobs.map(j => j.pause().catch(() => {})));
+    } else if (!hasCustomTrash) {
+      await this._abortYoutubeSubJobs(false);
+    }
     await this._abortAllWorkers();
+    if (wasActive && hasCustomTrash) {
+      await this._saveStateJournal(true).catch(() => {});
+    }
     await this._cleanupHandles();
 
     const baseFile = this.filePath || (this.saveDir && this.fileName ? path.join(this.saveDir, this.fileName) : '');
@@ -1580,6 +1632,8 @@ class DownloadJob extends EventEmitter {
             if (options.allowPermanentFallback === true) {
               for (const p of filesToRemove) await fsp.unlink(p).catch(() => {});
             } else {
+              this.status = wasActive ? 'paused' : prevStatus;
+              this.emit('update', this.toJSON());
               throw trashErr;
             }
           }
@@ -1589,12 +1643,19 @@ class DownloadJob extends EventEmitter {
           }
         }
       }
+      if (hasCustomTrash) {
+        await this._abortYoutubeSubJobs(false);
+      }
+      this.status = 'canceled';
       for (const jp of journalsToDelete) {
         if (fs.existsSync(jp)) await fsp.unlink(jp).catch(() => {});
       }
-    } else if (this.status !== 'completed') {
-      for (const jp of journalsToDelete) {
-        if (fs.existsSync(jp)) await fsp.unlink(jp).catch(() => {});
+    } else {
+      this.status = 'canceled';
+      if (prevStatus !== 'completed') {
+        for (const jp of journalsToDelete) {
+          if (fs.existsSync(jp)) await fsp.unlink(jp).catch(() => {});
+        }
       }
     }
     this.emit('update', this.toJSON());
@@ -1959,15 +2020,16 @@ class DownloadJob extends EventEmitter {
     }
   }
 
-  async _openAndPreallocateTargetFile() {
+  async _openAndPreallocateTargetFile(truncateExisting = false) {
     if (this.fileHandle) {
       try { await this.fileHandle.close(); } catch {}
       this.fileHandle = null;
     }
     const exists = fs.existsSync(this.filePath);
-    this.fileHandle = await fsp.open(this.filePath, exists ? 'r+' : 'w+');
+    const shouldCreateFresh = !exists || truncateExisting;
+    this.fileHandle = await fsp.open(this.filePath, shouldCreateFresh ? 'w+' : 'r+');
 
-    if (!exists && this.totalBytes > 0) {
+    if (shouldCreateFresh && this.totalBytes > 0) {
       if (process.platform === 'win32') {
         await new Promise((resolve) => {
           const t = setTimeout(resolve, 250);
@@ -2125,9 +2187,13 @@ class DownloadJob extends EventEmitter {
     const actualEnd = parseInt(m[2], 10);
     if (!Number.isFinite(actualStart) || !Number.isFinite(actualEnd)) return false;
     if (actualStart !== expectedStart || actualEnd < actualStart) return false;
-    if (m[3] !== '*' && this.totalBytes > 0) {
+    if (typeof expectedEnd === 'number' && expectedEnd >= expectedStart && actualEnd !== expectedEnd) {
+      return false;
+    }
+    const expectedTotal = this.probeTotalBytes > 0 ? this.probeTotalBytes : this.totalBytes;
+    if (m[3] !== '*' && expectedTotal > 0) {
       const reportedTotal = parseInt(m[3], 10);
-      if (reportedTotal !== this.totalBytes) return false;
+      if (reportedTotal !== expectedTotal) return false;
     }
     return true;
   }
@@ -2409,6 +2475,7 @@ class DownloadJob extends EventEmitter {
     seg.ip = targetIp;
 
     const expectedStart = seg.current;
+    const expectedEnd = seg.end;
     const { transport, reqOptions } = this._buildRequestOptions(seg, targetIp, expectedStart);
     let workerEntry = null;
     let settledEarly = false;
@@ -2458,7 +2525,7 @@ class DownloadJob extends EventEmitter {
         failEarly(rangeErr);
         return;
       }
-      if (sentRange && code === 206 && !this._validate206ContentRange(res.headers['content-range'], expectedStart, seg.end)) {
+      if (sentRange && code === 206 && !this._validate206ContentRange(res.headers['content-range'], expectedStart, expectedEnd)) {
         try { res.destroy(); } catch {}
         try { req.destroy(); } catch {}
         const rangeErr = new Error(`Invalid Content-Range in HTTP 206 response (${res.headers['content-range'] || 'missing'}) for expected start ${expectedStart}`);
@@ -2492,7 +2559,19 @@ class DownloadJob extends EventEmitter {
         try { req.destroy(); } catch {}
         return;
       }
-      workerEntry = this._consumeSegmentStream(seg, req, res);
+      let initialChain = Promise.resolve();
+      if (!sentRange && code === 200) {
+        if (seg.start !== 0 || seg.current !== 0 || seg.committed !== 0 || this.downloadedBytes !== 0) {
+          seg.start = 0;
+          seg.current = 0;
+          seg.committed = 0;
+          this.downloadedBytes = 0;
+          if (this.fileHandle) {
+            initialChain = this.fileHandle.truncate(0).catch(() => {});
+          }
+        }
+      }
+      workerEntry = this._consumeSegmentStream(seg, req, res, initialChain);
     });
 
     this.activeWorkers.set(seg.id, { req, isDiskPaused: () => false });
@@ -2523,6 +2602,7 @@ class DownloadJob extends EventEmitter {
     seg._hedging = true;
     this._activeHedges++;
     const expectedStart = seg.current;
+    const expectedEnd = seg.end;
     const altIp = this._pickHealthyIp(seg, seg.ip);
     const { transport, reqOptions } = this._buildRequestOptions(seg, altIp || seg.ip, expectedStart);
 
@@ -2548,7 +2628,7 @@ class DownloadJob extends EventEmitter {
 
     const req = transport.request(reqOptions, (res) => {
       const code = res.statusCode || 0;
-      if ((reqOptions.headers['Range'] && (code !== 206 || !this._validate206ContentRange(res.headers['content-range'], expectedStart, seg.end))) ||
+      if ((reqOptions.headers['Range'] && (code !== 206 || !this._validate206ContentRange(res.headers['content-range'], expectedStart, expectedEnd))) ||
           code < 200 || code >= 300 || this.status !== 'downloading' || seg.status !== 'downloading') {
         return stopHedge(res);
       }
@@ -2943,6 +3023,7 @@ class DownloadJob extends EventEmitter {
           fileName: this.fileName,
           filePath: this.filePath,
           totalBytes: this.totalBytes,
+          probeTotalBytes: this.probeTotalBytes,
           downloadedBytes: this.downloadedBytes,
           acceptRanges: this.acceptRanges,
           etag: this.etag,
@@ -3036,6 +3117,7 @@ class DownloadJob extends EventEmitter {
           fileName: this.fileName,
           filePath: this.filePath,
           totalBytes: this.totalBytes,
+          probeTotalBytes: this.probeTotalBytes,
           downloadedBytes: this.downloadedBytes,
           acceptRanges: this.acceptRanges,
           etag: this.etag,
@@ -3091,8 +3173,10 @@ class DownloadJob extends EventEmitter {
       const raw = await fsp.readFile(targetPath, 'utf8');
       const data = JSON.parse(raw);
       if (!Array.isArray(data.segments) || data.segments.length === 0) return false;
+      if (data.acceptRanges === false) return false;
       if (this.totalBytes > 0 && data.totalBytes !== this.totalBytes) return false;
       if (this.totalBytes <= 0 && data.totalBytes > 0) this.totalBytes = data.totalBytes;
+      if (data.probeTotalBytes > 0) this.probeTotalBytes = data.probeTotalBytes;
       if (this.etag && data.etag && data.etag !== this.etag) return false;
       if (this.lastModified && data.lastModified && data.lastModified !== this.lastModified) return false;
 
