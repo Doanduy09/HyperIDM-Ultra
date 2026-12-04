@@ -529,6 +529,8 @@ class DownloadJob extends EventEmitter {
     this._speedTimer = null;
     this._stateTimer = null;
     this._retryTimers = new Set();
+    this._probeSleepCancels = new Set();
+    this._sessionStartBytes = 0;
     this._telemetryTick = 0;
     this._ewmaWriteMs = 0;
     this._speedWindow = [];
@@ -648,6 +650,7 @@ class DownloadJob extends EventEmitter {
       if (unfinished.length > 0) {
         this.status = 'downloading';
         this.startTime = Date.now();
+        this._sessionStartBytes = this.downloadedBytes;
         this.currentSpeedBps = 0;
         this.etaSeconds = null;
         for (const sub of unfinished) {
@@ -746,7 +749,7 @@ class DownloadJob extends EventEmitter {
       if (needFreshProbe) {
         const preProbeUrl = this.finalUrl;
         const [meta] = await Promise.all([
-          this._probeUrl(preProbeUrl),
+          this._probeUrl(preProbeUrl, 0, null, 0, epoch),
           this._resolveCdnPool(preProbeUrl)
         ]);
         if (epoch !== this._runEpoch) return;
@@ -832,6 +835,7 @@ class DownloadJob extends EventEmitter {
       this.status = 'downloading';
       this._globalPendingWriteBytes = 0;
       this.startTime = Date.now();
+      this._sessionStartBytes = this.downloadedBytes;
       this._lastTickTime = Date.now();
       this._lastTickBytes = this.downloadedBytes;
 
@@ -1103,6 +1107,7 @@ class DownloadJob extends EventEmitter {
     this.acceptRanges = true;
     this.status = 'downloading';
     this.startTime = Date.now();
+    this._sessionStartBytes = 0;
     this._lastTickTime = Date.now();
     this._lastTickBytes = 0;
     this.downloadedBytes = 0;
@@ -1289,7 +1294,12 @@ class DownloadJob extends EventEmitter {
     this._releaseReservedPath();
     this.status = 'completed';
     this.endTime = Date.now();
+    const hlsSessionMs = Math.max(50, this.startTime ? (this.endTime - this.startTime) : this.elapsedMs);
     this.elapsedMs = this.endTime - this.startTime;
+    if (this.downloadedBytes > 0) {
+      const avgBps = Math.round(this.downloadedBytes / (hlsSessionMs / 1000));
+      if (Number.isFinite(avgBps) && avgBps > this.peakSpeedBps) this.peakSpeedBps = avgBps;
+    }
     this.currentSpeedBps = 0;
     this.etaSeconds = 0;
     this.emit('update', this.toJSON());
@@ -1382,6 +1392,7 @@ class DownloadJob extends EventEmitter {
     this.fileName = path.basename(this.filePath);
     this.serverHeader = 'YouTube Googlevideo Multi-Range Engine';
     this.startTime = Date.now();
+    this._sessionStartBytes = 0;
 
     if (formats.length === 1) {
       this.finalUrl = formats[0].url;
@@ -1421,6 +1432,7 @@ class DownloadJob extends EventEmitter {
         return;
       }
       this.status = 'downloading';
+      this._sessionStartBytes = this.downloadedBytes;
       this._lastTickTime = Date.now();
       this._lastTickBytes = this.downloadedBytes;
       this._startTelemetryLoop();
@@ -1589,7 +1601,13 @@ class DownloadJob extends EventEmitter {
     this._releaseReservedPath();
     this.status = 'completed';
     this.endTime = Date.now();
+    const ytSessionMs = Math.max(50, this.startTime ? (this.endTime - this.startTime) : this.elapsedMs);
     this.elapsedMs = this.endTime - this.startTime;
+    const ytSessionBytes = Math.max(0, this.downloadedBytes - (this._sessionStartBytes || 0));
+    if (ytSessionBytes > 0) {
+      const avgBps = Math.round(ytSessionBytes / (ytSessionMs / 1000));
+      if (Number.isFinite(avgBps) && avgBps > this.peakSpeedBps) this.peakSpeedBps = avgBps;
+    }
     this.currentSpeedBps = 0;
     this._speedWindow = [];
     this._etaSpeedEwma = 0;
@@ -1806,12 +1824,18 @@ class DownloadJob extends EventEmitter {
     this.emit('update', this.toJSON());
   }
 
-  async _probeUrl(targetUrl, redirectCount = 0, reqHeaders = null) {
+  async _probeUrl(targetUrl, redirectCount = 0, reqHeaders = null, rateRetryCount = 0, epoch = this._runEpoch) {
     if (redirectCount > 10) throw new Error('Too many redirects');
+    if (epoch !== this._runEpoch || this.status === 'canceled') {
+      throw new Error('Probe aborted');
+    }
     if (redirectCount === 0 && !this._rootIsPublic) {
       this._rootIsPublic = this._detectRootIsPublic(targetUrl);
     }
     await this._assertSubresourceSafe(targetUrl);
+    if (epoch !== this._runEpoch || this.status === 'canceled') {
+      throw new Error('Probe aborted');
+    }
     const parsed = new URL(targetUrl);
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
@@ -1854,7 +1878,7 @@ class DownloadJob extends EventEmitter {
             const prevKey = Object.keys(nextHeaders).find(k => k.toLowerCase() === 'cookie') || 'Cookie';
             nextHeaders[prevKey] = nextHeaders[prevKey] ? `${nextHeaders[prevKey]}; ${newCookies}` : newCookies;
           }
-          this._probeUrl(nextUrl, redirectCount + 1, nextHeaders).then(resolve).catch(reject);
+          this._probeUrl(nextUrl, redirectCount + 1, nextHeaders, 0, epoch).then(resolve).catch(reject);
           return;
         }
 
@@ -1921,7 +1945,7 @@ class DownloadJob extends EventEmitter {
                 const prevKey = Object.keys(nextHeaders).find(k => k.toLowerCase() === 'cookie') || 'Cookie';
                 nextHeaders[prevKey] = nextHeaders[prevKey] ? `${nextHeaders[prevKey]}; ${newCookies}` : newCookies;
               }
-              this._probeUrl(nextTargetUrl, redirectCount + 1, nextHeaders).then(resolve).catch(reject);
+              this._probeUrl(nextTargetUrl, redirectCount + 1, nextHeaders, 0, epoch).then(resolve).catch(reject);
               return;
             }
 
@@ -1937,6 +1961,46 @@ class DownloadJob extends EventEmitter {
               serverHeader: res.headers['server'] || 'Web',
               fileName: ''
             });
+          });
+          return;
+        }
+
+        if ((code === 429 || code === 503) && rateRetryCount < 3) {
+          const raRaw = res.headers['retry-after'];
+          res.resume();
+          let waitMs = 500 * (rateRetryCount + 1);
+          if (raRaw) {
+            const sec = parseInt(String(raRaw).trim(), 10);
+            if (!Number.isNaN(sec) && sec > 0) {
+              waitMs = sec * 1000;
+            } else {
+              const dt = Date.parse(String(raRaw));
+              if (Number.isFinite(dt) && dt > Date.now()) waitMs = dt - Date.now();
+            }
+          }
+          waitMs = Math.max(250, Math.min(5000, waitMs));
+          new Promise((resSleep) => {
+            let done = false;
+            const cancelFn = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(t);
+              this._probeSleepCancels.delete(cancelFn);
+              resSleep(false);
+            };
+            const t = setTimeout(() => {
+              if (done) return;
+              done = true;
+              this._probeSleepCancels.delete(cancelFn);
+              resSleep(true);
+            }, waitMs);
+            t.unref?.();
+            this._probeSleepCancels.add(cancelFn);
+          }).then((ok) => {
+            if (!ok || epoch !== this._runEpoch || this.status === 'canceled') {
+              return reject(new Error('Probe aborted'));
+            }
+            return this._probeUrl(targetUrl, redirectCount, activeHeaders, rateRetryCount + 1, epoch).then(resolve, reject);
           });
           return;
         }
@@ -1966,7 +2030,13 @@ class DownloadJob extends EventEmitter {
         if (fnStar) {
           try { fileName = decodeURIComponent(fnStar[1]); } catch { fileName = fnStar[1]; }
         } else if (fnPlain) {
-          fileName = fnPlain[1].trim();
+          let rawPlain = fnPlain[1].trim();
+          if (/[\x80-\xFF]/.test(rawPlain) && !/[^\x00-\xFF]/.test(rawPlain)) {
+            try {
+              rawPlain = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(rawPlain, 'latin1'));
+            } catch {}
+          }
+          fileName = rawPlain;
         }
         fileName = decodeRfc2047(fileName).replace(/^["']|["']$/g, '').trim();
 
@@ -3156,6 +3226,12 @@ class DownloadJob extends EventEmitter {
       }
       this._retryTimers.clear();
     }
+    if (this._probeSleepCancels && this._probeSleepCancels.size > 0) {
+      for (const fn of Array.from(this._probeSleepCancels)) {
+        try { fn(); } catch {}
+      }
+      this._probeSleepCancels.clear();
+    }
   }
 
   async _checkCompletion() {
@@ -3165,6 +3241,7 @@ class DownloadJob extends EventEmitter {
 
     this.status = 'completed';
     this.endTime = Date.now();
+    const sessionMs = Math.max(50, this.startTime ? (this.endTime - this.startTime) : this.elapsedMs);
     if (this.startTime) {
       this.elapsedMs += this.endTime - this.startTime;
       this.startTime = 0;
@@ -3173,6 +3250,11 @@ class DownloadJob extends EventEmitter {
       this.totalBytes = this.downloadedBytes;
     } else {
       this.downloadedBytes = this.totalBytes;
+    }
+    const sessionBytes = Math.max(0, this.downloadedBytes - (this._sessionStartBytes || 0));
+    if (sessionBytes > 0) {
+      const avgBps = Math.round(sessionBytes / (sessionMs / 1000));
+      if (Number.isFinite(avgBps) && avgBps > this.peakSpeedBps) this.peakSpeedBps = avgBps;
     }
     this.currentSpeedBps = 0;
     this._speedWindow = [];
@@ -3392,7 +3474,7 @@ class DownloadJob extends EventEmitter {
 
   _sanitizeFileName(name) {
     if (!name) return '';
-    return name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
+    return name.replace(/[<>:"/\\|?*\x00-\x1F\u202A-\u202E\u2066-\u2069]/g, '_').trim();
   }
 
   async _resolveUniqueFilePath(initialPath) {
@@ -3407,15 +3489,20 @@ class DownloadJob extends EventEmitter {
     };
 
     const journalPath = `${initialPath}.hyper.json`;
-    if (fs.existsSync(journalPath)) {
+    const journalCandidates = [journalPath, `${journalPath}.tmp`];
+    let matchedJournal = false;
+    for (const jp of journalCandidates) {
+      if (!fs.existsSync(jp)) continue;
       try {
-        const meta = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+        const meta = JSON.parse(fs.readFileSync(jp, 'utf8'));
         const existingOwner = RESERVED_TARGET_PATHS.get(initialPath.toLowerCase());
         if (meta && (meta.id === this.id || (!existingOwner && meta.url === this.url))) {
+          matchedJournal = true;
           return reserve(initialPath);
         }
       } catch {}
-    } else if (this.filePath === initialPath && this.downloadedBytes > 0 && fs.existsSync(initialPath)) {
+    }
+    if (!matchedJournal && this.filePath === initialPath && this.downloadedBytes > 0 && fs.existsSync(initialPath)) {
       return reserve(initialPath);
     }
     if (!isTakenByOther(initialPath)) return reserve(initialPath);

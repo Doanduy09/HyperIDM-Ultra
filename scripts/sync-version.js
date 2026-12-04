@@ -58,6 +58,7 @@ const targets = [
     rel: 'public/index.html',
     apply: (s) => {
       let out = replaceChecked(s, /(<title>Duytai Downloader v)[0-9.]+( —)/, `$1${version}$2`, 'index.html title');
+      out = replaceChecked(out, /(<span id="brandVersionLabel">Duytai v)[0-9.]+(<\/span>)/, `$1${version}$2`, 'index.html navbar brand');
       out = replaceChecked(out, /(Duytai 64-Bit v)[0-9.]+/g, `$1${version}`, 'index.html Duytai 64-Bit v');
       return replaceChecked(out, /(Động cơ Duytai v)[0-9.]+/g, `$1${version}`, 'index.html Engine v');
     },

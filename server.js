@@ -349,7 +349,7 @@ async function loadHistory() {
           if (item.filePath && deletedPaths.has(String(item.filePath).toLowerCase())) continue;
           const isGhostLocal = String(item.id || '').startsWith('local-')
             && /^file:\/\//i.test(String(item.url || ''))
-            && (item.status === 'error' || !item.filePath || !fs.existsSync(item.filePath));
+            && (item.status === 'error' || !item.filePath || !fs.existsSync(item.filePath) || /^~\$|^\._/i.test(String(item.fileName || '')));
           if (isGhostLocal) continue;
           const job = new DownloadJob({
             id: sanitizeJobId(item.id),
@@ -506,11 +506,14 @@ async function syncExistingDownloads() {
       const entries = await fsp.readdir(dir, { withFileTypes: true });
       for (const ent of entries) {
         if (!ent.isFile()) continue;
-        if (ent.name.endsWith('.hyper.json') || ent.name === 'desktop.ini') continue;
+        const lowerName = ent.name.toLowerCase();
+        if (lowerName.startsWith('~$') || lowerName.startsWith('._') ||
+            lowerName === 'desktop.ini' || lowerName === 'thumbs.db' || lowerName === '.ds_store' ||
+            /\.(?:hyper\.json(?:\.tmp)?|tmp|part|crdownload|opdownload|download|!ut)$/i.test(lowerName)) continue;
         const fullPath = path.join(dir, ent.name);
         if (existingPaths.has(fullPath.toLowerCase()) || deletedPaths.has(fullPath.toLowerCase())) continue;
         // Skip partial/managed files belonging to active or historical HTTP jobs
-        if (fs.existsSync(`${fullPath}.hyper.json`)) continue;
+        if (fs.existsSync(`${fullPath}.hyper.json`) || fs.existsSync(`${fullPath}.hyper.json.tmp`)) continue;
         let hasManagedJob = false;
         for (const existingJob of jobs.values()) {
           if (existingJob.fileName && existingJob.fileName.toLowerCase() === ent.name.toLowerCase() &&
@@ -1286,6 +1289,8 @@ const server = http.createServer(async (req, res) => {
     for (const [id, job] of jobs.entries()) {
       if (job.status === 'completed') {
         recordDeletedJob(job);
+        batchQueue.remove(job);
+        speedLimiter.setJobLimit(id, 0);
         jobs.delete(id);
         removedCount++;
       }
@@ -1468,8 +1473,12 @@ const server = http.createServer(async (req, res) => {
       try {
         const hashSha256 = crypto.createHash('sha256');
         const hashMd5 = crypto.createHash('md5');
+        let streamedBytes = 0;
         const stream = fs.createReadStream(job.filePath);
-        stream.on('data', d => { hashSha256.update(d); hashMd5.update(d); });
+        req.on('close', () => {
+          if (!res.writableEnded) stream.destroy();
+        });
+        stream.on('data', d => { streamedBytes += d.length; hashSha256.update(d); hashMd5.update(d); });
         stream.on('end', () => {
           const sha256 = hashSha256.digest('hex');
           const md5 = hashMd5.digest('hex');
@@ -1482,9 +1491,13 @@ const server = http.createServer(async (req, res) => {
           };
           broadcastState(false);
           scheduleSaveHistory(false);
-          return sendJson(res, 200, { ok: true, sha256, md5, size: fs.statSync(job.filePath).size }, req);
+          if (!res.headersSent) {
+            return sendJson(res, 200, { ok: true, sha256, md5, size: streamedBytes }, req);
+          }
         });
-        stream.on('error', err => sendJson(res, 500, { error: err.message }, req));
+        stream.on('error', err => {
+          if (!res.headersSent) sendJson(res, 500, { error: err.message }, req);
+        });
         return;
       } catch (e) {
         return sendJson(res, 500, { error: e.message }, req);

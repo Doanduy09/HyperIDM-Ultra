@@ -1152,4 +1152,125 @@ test('v7.7.0 regression: cli.js flags/error exit code and duytai-native-host all
   const replyObj = JSON.parse(nhRes.stdout.subarray(4, 4 + replyLen).toString('utf8'));
   assert.equal(typeof replyObj.ok, 'boolean');
 });
+
+test('v7.7.1 regression: probe 429 Retry-After, .hyper.json.tmp resume, sub-500ms peakSpeedBps, and UTF-8 Content-Disposition recovery', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duytai-v771-'));
+  const payload = Buffer.alloc(1024 * 1024);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 17 + 9) & 0xff;
+  const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+  // Raw TCP server to emit real wire bytes (RFC-non-compliant UTF-8 & pure Latin-1 in Content-Disposition)
+  const rawSrv = net.createServer((sock) => {
+    sock.once('data', (chunk) => {
+      const firstLine = chunk.toString('latin1').split('\r\n')[0] || '';
+      if (firstLine.includes('/utf8-mojibake')) {
+        const hdr = Buffer.concat([
+          Buffer.from('HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nContent-Disposition: attachment; filename="', 'ascii'),
+          Buffer.from('Google_AI_Ultra_三步法.zip', 'utf8'),
+          Buffer.from('"\r\nConnection: close\r\n\r\nx', 'ascii')
+        ]);
+        sock.end(hdr);
+      } else {
+        const hdr = Buffer.from('HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nContent-Length: 1\r\nContent-Disposition: attachment; filename="caf\u00e9.pdf"\r\nConnection: close\r\n\r\nx', 'latin1');
+        sock.end(hdr);
+      }
+    });
+  });
+  await new Promise(r => rawSrv.listen(0, '127.0.0.1', r));
+  const rawPort = rawSrv.address().port;
+
+  let probe429Left = 2;
+  let worker429Left = 1;
+  const srv = http.createServer((req, res) => {
+    const r = req.headers.range || '';
+    if (req.url === '/rate429.bin') {
+      if (r === 'bytes=0-0' && probe429Left > 0) {
+        probe429Left--;
+        res.writeHead(429, { 'Retry-After': '1' });
+        return res.end('slow down probe');
+      }
+      if (r !== 'bytes=0-0' && worker429Left > 0) {
+        worker429Left--;
+        res.writeHead(429, { 'Retry-After': '1' });
+        return res.end('slow down worker');
+      }
+    }
+    if (r.startsWith('bytes=')) {
+      const [a, b] = r.slice(6).split('-');
+      const start = parseInt(a, 10) || 0;
+      const end = b ? Math.min(payload.length - 1, parseInt(b, 10)) : payload.length - 1;
+      const slice = payload.subarray(start, end + 1);
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+        'Content-Length': slice.length,
+        ETag: '"v771"'
+      });
+      return res.end(slice);
+    }
+    res.writeHead(200, { 'Content-Length': payload.length, 'Accept-Ranges': 'bytes', ETag: '"v771"' });
+    res.end(payload);
+  });
+
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  try {
+    // 1) Content-Disposition UTF-8-as-Latin-1 recovery + pure Latin-1 preservation
+    const probeJob = new DownloadJob({ url: `http://127.0.0.1:${rawPort}/utf8-mojibake`, saveDir: dir });
+    const m1 = await probeJob._probeUrl(`http://127.0.0.1:${rawPort}/utf8-mojibake`);
+    assert.equal(m1.fileName, 'Google_AI_Ultra_三步法.zip');
+    const m2 = await probeJob._probeUrl(`http://127.0.0.1:${rawPort}/pure-latin1`);
+    assert.equal(m2.fileName, 'café.pdf');
+
+    // 2) Probe + Worker HTTP 429 Retry-After recovery + peakSpeedBps > 0 on fast completion
+    const job429 = new DownloadJob({ url: `http://127.0.0.1:${port}/rate429.bin`, saveDir: dir, fileName: 'rate429.bin', maxConnections: 4 });
+    const done429 = new Promise((resolve, reject) => {
+      job429.on('completed', resolve);
+      job429.on('update', s => { if (s.status === 'error') reject(new Error(s.error)); });
+    });
+    job429.start();
+    const fin429 = await done429;
+    assert.equal(probe429Left, 0);
+    assert.equal(worker429Left, 0);
+    assert.ok(fin429.peakSpeedBps > 0, `Expected peakSpeedBps > 0, got ${fin429.peakSpeedBps}`);
+    const sha429 = crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, 'rate429.bin'))).digest('hex');
+    assert.equal(sha429, expectedSha);
+
+    // 3) Corrupt .hyper.json + valid .hyper.json.tmp resumes exact file without renaming to (1)
+    const target = path.join(dir, 'crash-recover.bin');
+    const half = 512 * 1024;
+    const partial = Buffer.alloc(payload.length, 0);
+    payload.copy(partial, 0, 0, half);
+    fs.writeFileSync(target, partial);
+    fs.writeFileSync(`${target}.hyper.json`, '{BROKEN_MID_WRITE');
+    fs.writeFileSync(`${target}.hyper.json.tmp`, JSON.stringify({
+      id: 'tmp-recover-1',
+      url: `http://127.0.0.1:${port}/crash-recover.bin`,
+      finalUrl: `http://127.0.0.1:${port}/crash-recover.bin`,
+      totalBytes: payload.length,
+      acceptRanges: true,
+      etag: '"v771"',
+      fileName: 'crash-recover.bin',
+      filePath: target,
+      segments: [
+        { id: 0, start: 0, current: half, committed: half, end: half - 1, status: 'completed' },
+        { id: 1, start: half, current: half, committed: half, end: payload.length - 1, status: 'pending' }
+      ]
+    }));
+    const recJob = new DownloadJob({ id: 'tmp-recover-1', url: `http://127.0.0.1:${port}/crash-recover.bin`, saveDir: dir, fileName: 'crash-recover.bin', maxConnections: 2 });
+    const doneRec = new Promise((resolve, reject) => {
+      recJob.on('completed', resolve);
+      recJob.on('update', s => { if (s.status === 'error') reject(new Error(s.error)); });
+    });
+    recJob.start();
+    const finRec = await doneRec;
+    assert.equal(finRec.filePath, target, 'Must resume original file path rather than creating (1)');
+    assert.ok(finRec.peakSpeedBps > 0, 'Resumed fast completion must report non-zero peakSpeedBps');
+    const shaRec = crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex');
+    assert.equal(shaRec, expectedSha);
+  } finally {
+    await new Promise(r => rawSrv.close(r));
+    await new Promise(r => srv.close(r));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
 // [/VERIFIED-GOLDEN]

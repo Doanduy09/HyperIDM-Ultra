@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Duytai Downloader v7.7.0 — Cross-Platform 64/128-Thread Engine</title>
+  <title>Duytai Downloader v7.7.1 — Cross-Platform 64/128-Thread Engine</title>
   <link rel="icon" type="image/png" href="/logo.png" />
   <style>
     :root[data-theme="light"] {
@@ -773,16 +773,34 @@
       display: inline-flex;
       align-items: center;
       gap: 3px;
+      flex-wrap: nowrap;
+      max-width: 100%;
     }
 
     .mini-btn {
-      padding: 2px 6px;
+      padding: 2px 5px;
       font-size: 11px;
+      line-height: 1.2;
       border-radius: 3px;
       border: 1px solid var(--border-main);
       background: var(--bg-panel);
       color: var(--text-main);
       cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .chk-pill {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--green);
+      background: rgba(22, 163, 74, 0.1);
+      border: 1px solid rgba(22, 163, 74, 0.28);
+      border-radius: 3px;
+      padding: 1px 4px;
+      margin-right: 2px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .mini-btn:hover {
@@ -799,31 +817,37 @@
 
     /* 4. STATUS BAR (Chuẩn Desktop IDM 6.43) */
     .idm-statusbar {
-      height: 26px;
+      min-height: 26px;
       background: var(--bg-statusbar);
       border-top: 1px solid var(--border-main);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 10px;
+      padding: 3px 10px;
+      gap: 8px;
       font-size: 11.5px;
       color: var(--text-sub);
       flex-shrink: 0;
+      overflow: hidden;
     }
 
     .sb-left, .sb-right {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
+      min-width: 0;
+      overflow: hidden;
     }
 
     .sb-item {
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      padding-right: 10px;
+      padding-right: 9px;
       border-right: 1px solid var(--border-main);
       font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .sb-item:last-child {
@@ -1059,6 +1083,7 @@
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+      white-space: nowrap;
     }
 
     .btn-std:hover {
@@ -1157,7 +1182,7 @@
     <div class="menu-left">
       <div class="app-icon-badge" style="display:flex;align-items:center;gap:6px;">
         <img src="/logo.png" alt="D" style="width:18px;height:18px;border-radius:4px;" />
-        <span>Duytai v7.5 Pro</span>
+        <span id="brandVersionLabel">Duytai v7.7.1</span>
       </div>
 
       <div class="menu-wrap">
@@ -1398,15 +1423,15 @@
           <thead>
             <tr>
               <th style="width: 32px; text-align:center;"><input type="checkbox" id="chkSelectAllRows" onchange="toggleSelectAllRows(this.checked)" title="Chọn / Bỏ chọn tất cả" /></th>
-              <th style="width: 19%;">Tên tệp</th>
-              <th style="width: 9%;">Thể loại</th>
-              <th style="width: 8%;">Kích thước</th>
-              <th style="width: 15%;">Trạng thái</th>
-              <th style="width: 8%;">Thời gian còn lại</th>
-              <th style="width: 9%;">Tốc độ truyền</th>
-              <th style="width: 7%;">Số luồng</th>
-              <th style="width: 9%;">Thử tải lần cuối</th>
-              <th style="width: 14%;">Mã băm / Thao tác</th>
+              <th style="width: 21%;">Tên tệp</th>
+              <th style="width: 9.5%;">Thể loại</th>
+              <th style="width: 7.5%;">Kích thước</th>
+              <th style="width: 13.5%;">Trạng thái</th>
+              <th style="width: 6.5%;">Còn lại</th>
+              <th style="width: 9%;">Tốc độ</th>
+              <th style="width: 5%;">Luồng</th>
+              <th style="width: 7%;">Lần cuối</th>
+              <th style="width: 196px;">Mã băm / Thao tác</th>
             </tr>
           </thead>
           <tbody id="jobsTableBody">
@@ -1424,14 +1449,14 @@
   <!-- 4. DESKTOP STATUS BAR -->
   <div class="idm-statusbar">
     <div class="sb-left">
-      <div class="sb-item">📋 Tổng số tệp: <b id="sbTotalFiles">0</b> (<span id="sbActiveFiles">0 đang tải</span>)</div>
-      <div class="sb-item">🚀 Tốc độ hiện tại: <b id="sbLiveSpeed" style="color:var(--accent);">0.00 MB/s (0.0 Mbps)</b></div>
-      <div class="sb-item">🏆 Đỉnh tốc độ (Peak): <b id="sbPeakSpeed">0.00 MB/s</b></div>
-      <div class="sb-item">⚡ Cắt luồng động (Work-Stealing): <b id="sbSteals">0 lần</b></div>
+      <div class="sb-item">📋 Tệp: <b id="sbTotalFiles">0</b> (<span id="sbActiveFiles">0 đang tải</span>)</div>
+      <div class="sb-item">🚀 Tốc độ: <b id="sbLiveSpeed" style="color:var(--accent);">0.00 MB/s (0.0 Mbps)</b></div>
+      <div class="sb-item">🏆 Đỉnh: <b id="sbPeakSpeed">0.00 MB/s</b></div>
+      <div class="sb-item">⚡ Work-Steal: <b id="sbSteals">0 lần</b></div>
     </div>
     <div class="sb-right">
-      <div class="sb-item">💾 Ghép file ở 99%: <b style="color:var(--green);">0 ms In-Place</b></div>
-      <div class="sb-item" id="sbTrayInfo">🟢 Hệ thống bắt link ngầm: Đang hoạt động</div>
+      <div class="sb-item">💾 Ghép 99%: <b style="color:var(--green);">0 ms In-Place</b></div>
+      <div class="sb-item" id="sbTrayInfo">🟢 Bắt link ngầm: Bật</div>
     </div>
   </div>
 
@@ -1439,7 +1464,7 @@
   <div class="modal-backdrop" id="progressModalBackdrop">
     <div class="idm-dialog">
       <div class="dialog-titlebar">
-        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.7.0</span>
+        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.7.1</span>
         <button class="dialog-close" onclick="closeProgressDialog()">✕</button>
       </div>
 
@@ -1575,13 +1600,13 @@
             <input type="text" id="modalSaveDirInput" placeholder="Thư mục lưu mặc định" />
           </div>
         </div>
-        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; align-items:end;">
           <div class="form-row">
             <label>Cookie / Authorization Header (Tùy chọn):</label>
             <input type="text" id="modalCookieInput" placeholder="Cookie: session=..." />
           </div>
           <div class="form-row">
-            <label>Mã băm kiểm tra SHA-256 / SHA-1 / MD5 (Tùy chọn):</label>
+            <label>Mã băm SHA-256 / SHA-1 / MD5 (Tùy chọn):</label>
             <input type="text" id="modalHashInput" placeholder="Tự động đối chiếu khi tải xong" />
           </div>
         </div>
@@ -1630,7 +1655,7 @@
   <div class="modal-backdrop" id="optionsModalBackdrop">
     <div class="idm-dialog" style="width: 560px;">
       <div class="dialog-titlebar">
-        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.7.0</span>
+        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.7.1</span>
         <button class="dialog-close" onclick="closeModal('optionsModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -1650,9 +1675,9 @@
           <label><input type="checkbox" id="optAutoCapture" checked style="width:auto; margin-right:6px;" onchange="setAutoCapture(this.checked)" /> Tự động chạy ngầm ở Khay hệ thống (System Tray) và bắt link khi Copy vào Clipboard</label>
         </div>
         <div style="padding:10px; border-radius:6px; background:var(--bg-quickbar); border:1px solid var(--border-main); font-size:12px; line-height:1.5;">
-          <b>🧩 Chế độ chạy ngầm System Tray (`Duytai.exe`):</b><br/>
-          • Ứng dụng `Duytai.exe` luôn thường trú dưới khay hệ thống góc phải màn hình Windows.<br/>
-          • Khi anh Copy bất kỳ link `.zip, .rar, .exe, .ipsw, .mp4, .iso, YouTube, IPSW.me...`, hộp thoại bắt link chuẩn IDM sẽ tự động bật lên tức thì!
+          <b>🧩 Chế độ chạy ngầm System Tray (<code>Duytai.exe</code>):</b><br/>
+          • Ứng dụng <code>Duytai.exe</code> luôn thường trú dưới khay hệ thống góc phải màn hình Windows.<br/>
+          • Khi anh Copy bất kỳ link <code>.zip, .rar, .exe, .ipsw, .mp4, .iso, YouTube, IPSW.me...</code>, hộp thoại bắt link chuẩn IDM sẽ tự động bật lên tức thì!
         </div>
       </div>
       <div class="dialog-footer">
@@ -1669,7 +1694,7 @@
   <div class="modal-backdrop" id="compareModalBackdrop">
     <div class="idm-dialog" style="width: 760px;">
       <div class="dialog-titlebar">
-        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.7.0</span>
+        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.7.1</span>
         <button class="dialog-close" onclick="closeModal('compareModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -1745,7 +1770,7 @@
         <div id="grabberResults" style="max-height:260px; overflow:auto; border:1px solid var(--border-main); border-radius:4px; padding:6px; background:var(--bg-quickbar);"></div>
       </div>
       <div class="dialog-footer">
-        <button class="btn-std" id="grabberToggleAllBtn" onclick="toggleGrabberSelectAll()">☐ Bỏ chọn tất cả</button>
+        <button class="btn-std" id="grabberToggleAllBtn" onclick="toggleGrabberSelectAll()" disabled>✔ Chọn tất cả</button>
         <div style="display:flex; gap:6px;">
           <button class="btn-std primary" onclick="queueGrabbedLinks()">🚀 Tải các mục đã chọn</button>
           <button class="btn-std" onclick="closeModal('grabberModalBackdrop')">Đóng</button>
@@ -1767,7 +1792,7 @@
           <button class="btn-std primary" onclick="runZipPreview()">📦 Đọc ZIP</button>
         </div>
         <div id="zipPreviewStatus" style="font-size:11.5px; color:var(--text-muted); margin-bottom:6px;">Hỗ trợ xem mục lục bên trong archive mà không cần tải hết.</div>
-        <div id="zipPreviewList" style="max-height:260px; overflow:auto; border:1px solid var(--border-main); border-radius:4px; padding:6px; font-family:monospace; font-size:11.5px;"></div>
+        <div id="zipPreviewList" style="display:none; max-height:260px; overflow:auto; border:1px solid var(--border-main); border-radius:4px; padding:6px; font-family:monospace; font-size:11.5px;"></div>
       </div>
       <div class="dialog-footer">
         <span></span>
@@ -1903,6 +1928,23 @@
       const m = Math.floor(sec / 60);
       const s = sec % 60;
       return `${m}p ${s}s`;
+    }
+
+    function formatLastTryTime(val) {
+      if (!val) return '--';
+      if (typeof val === 'number') {
+        const d = new Date(val);
+        return Number.isNaN(d.getTime()) ? '--' : d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      }
+      const str = String(val).trim();
+      if (!str) return '--';
+      const viMatch = /^(\d{1,2}:\d{2}(?::\d{2})?)\s*,?\s+\d{1,2}\/\d{1,2}\/\d{2,4}/.exec(str);
+      if (viMatch) return viMatch[1];
+      const d = new Date(str);
+      if (!Number.isNaN(d.getTime())) {
+        return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      }
+      return str.length <= 16 ? str : '--';
     }
 
     function inferJobCategory(job) {
@@ -2102,16 +2144,24 @@
         const fillCls = job.status === 'paused' ? 'paused' : (job.status === 'error' ? 'error' : '');
         const chk = (job.idm && job.idm.checksum) ? job.idm.checksum : null;
         const chkAlgo = chk ? String(chk.algo || chk.algorithm || 'HASH').toUpperCase() : '';
+        const shortAlgo = chkAlgo.includes('NTFS') ? 'OK' : (chkAlgo.includes('SHA-256') || chkAlgo.includes('SHA256') ? 'SHA' : chkAlgo.slice(0, 4));
         let chkText = '';
-        if (chk && (chk.status === 'ok' || chk.status === 'verified' || chk.status === 'computed')) chkText = `✔ ${chkAlgo}`;
-        else if (chk && chk.status === 'verifying') chkText = `⏳ Hash...`;
-        else if (chk && chk.status === 'mismatch') chkText = `⚠ Lệch Hash`;
+        let chkTitle = '';
+        if (chk && (chk.status === 'ok' || chk.status === 'verified' || chk.status === 'computed')) {
+          chkText = `✔${shortAlgo ? ' ' + shortAlgo : ''}`;
+          chkTitle = `${chkAlgo}${chk.actual ? ': ' + chk.actual : ''}`;
+        } else if (chk && chk.status === 'verifying') {
+          chkText = `⏳`;
+          chkTitle = 'Đang tính mã băm...';
+        } else if (chk && chk.status === 'mismatch') {
+          chkText = `⚠`;
+          chkTitle = 'Cảnh báo: Mã băm không khớp!';
+        }
 
-        const lastTry = job.lastTryTime
-          ? new Date(job.lastTryTime).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-          : '--';
+        const lastTry = formatLastTryTime(job.lastTryTime || job.endTime);
         const safeStatusLabel = escapeHtml(statusVi[job.status] || job.status);
         const safeChkText = escapeHtml(chkText);
+        const safeChkTitle = escapeHtml(chkTitle);
         const progWidth = Math.max(0, Math.min(100, Number(job.progress || 0)));
         const isActiveJob = job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing';
         const rowSig = `${isChecked}|${isSel}|${job.fileName}|${cat}|${job.totalBytes}|${job.status}|${prog}|${job.etaSeconds}|${speedText}|${activeSegs}/${segs.length || job.maxConnections || 64}|${lastTry}|${chkText}`;
@@ -2155,7 +2205,7 @@
             <td style="color:var(--text-muted);">${lastTry}</td>
             <td data-no-row-select="1">
               <div class="row-mini-actions">
-                ${safeChkText ? `<span style="font-size:10.5px; color:var(--green); font-weight:700; margin-right:3px;">${safeChkText}</span>` : ''}
+                ${safeChkText ? `<span class="chk-pill" title="${safeChkTitle}">${safeChkText}</span>` : ''}
                 <button class="mini-btn" data-action="progress" title="Mở Hộp thoại Tiến trình IDM">📊</button>
                 ${isActiveJob
                   ? `<button class="mini-btn" data-action="pause" title="Tạm dừng">⏸</button>`
@@ -2240,6 +2290,10 @@
     }
 
     function renderSnapshot(data) {
+      if (data.version) {
+        const brandEl = document.getElementById('brandVersionLabel');
+        if (brandEl) brandEl.textContent = `Duytai v${data.version}`;
+      }
       if (data.defaultSaveDir && !defaultSaveDir) {
         defaultSaveDir = data.defaultSaveDir;
         const modalDir = document.getElementById('modalSaveDirInput');
@@ -2365,7 +2419,7 @@
       };
 
       const pct = Number(job.progress || 0).toFixed(2);
-      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.7.0`;
+      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.7.1`;
       document.getElementById('dlgUrl').textContent = job.finalUrl || job.url;
       document.getElementById('dlgFileName').textContent = `${job.fileName} (${job.saveDir || defaultSaveDir})`;
       document.getElementById('dlgStatus').textContent = statusMap[job.status] || job.status;
@@ -3007,7 +3061,10 @@
           </label>
         `).join('') || '<div style="padding:10px;color:var(--text-muted);">Không tìm thấy liên kết phù hợp.</div>';
         const toggleBtn = document.getElementById('grabberToggleAllBtn');
-        if (toggleBtn) toggleBtn.textContent = '☐ Bỏ chọn tất cả';
+        if (toggleBtn) {
+          toggleBtn.disabled = shown.length === 0;
+          toggleBtn.textContent = shown.length > 0 ? '☐ Bỏ chọn tất cả' : '✔ Chọn tất cả';
+        }
       } catch (err) {
         st.textContent = '❌ ' + (err.message || 'Lỗi Site Grabber');
       }
@@ -3044,6 +3101,8 @@
     }
 
     function openZipPreviewModal(prefillUrl = '') {
+      const box = document.getElementById('zipPreviewList');
+      if (box && !box.innerHTML.trim()) box.style.display = 'none';
       if (prefillUrl) document.getElementById('zipPreviewUrlInput').value = prefillUrl;
       document.getElementById('zipPreviewModalBackdrop').classList.add('open');
       if (prefillUrl) runZipPreview();
@@ -3059,6 +3118,7 @@
       }
       st.textContent = '⏳ Đang đọc mục lục ZIP qua HTTP 206 Range...';
       box.innerHTML = '';
+      box.style.display = 'none';
       try {
         const res = await apiFetch('/api/zip-preview', {
           method: 'POST',
@@ -3069,6 +3129,7 @@
         if (!res.ok) throw new Error(data.error || 'Không đọc được ZIP');
         const entries = data.entries || [];
         st.textContent = `✅ ${data.totalEntries || entries.length} mục (${formatBytes(data.totalUncompressed || 0)})`;
+        box.style.display = 'block';
         box.innerHTML = entries.slice(0, 200).map(e =>
           `<div style="padding:2px 0;border-bottom:1px solid var(--border-soft);display:flex;justify-content:space-between;gap:8px;"><span>${escapeHtml(e.name)}</span><span style="color:var(--text-muted);">${formatBytes(e.uncompressedSize || 0)}</span></div>`
         ).join('');

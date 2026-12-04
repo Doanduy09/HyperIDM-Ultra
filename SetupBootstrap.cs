@@ -14,9 +14,9 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DOANDUY Software")]
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
-[assembly: AssemblyVersion("7.7.0.0")]
-[assembly: AssemblyFileVersion("7.7.0.0")]
-[assembly: AssemblyInformationalVersion("7.7.0")]
+[assembly: AssemblyVersion("7.7.1.0")]
+[assembly: AssemblyFileVersion("7.7.1.0")]
+[assembly: AssemblyInformationalVersion("7.7.1")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDMSetup
