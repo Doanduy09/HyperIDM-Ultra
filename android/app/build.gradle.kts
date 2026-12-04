@@ -11,18 +11,24 @@ android {
         applicationId = "com.doanduy.duytai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 761
-        versionName = "7.6.1"
+        versionCode = 70700
+        versionName = "7.7.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
         create("release") {
             val ksPath = System.getenv("DUYTAI_KEYSTORE_PATH") ?: "duytai-release.jks"
-            storeFile = file(ksPath)
-            storePassword = System.getenv("DUYTAI_KEYSTORE_PASSWORD") ?: "DuytaiSign#2026"
-            keyAlias = System.getenv("DUYTAI_KEY_ALIAS") ?: "duytai"
-            keyPassword = System.getenv("DUYTAI_KEY_PASSWORD") ?: "DuytaiSign#2026"
+            val ksFile = file(ksPath)
+            val ksPass = System.getenv("DUYTAI_KEYSTORE_PASSWORD")
+            val kAlias = System.getenv("DUYTAI_KEY_ALIAS") ?: "duytai"
+            val kPass = System.getenv("DUYTAI_KEY_PASSWORD") ?: ksPass
+            if (ksFile.exists() && !ksPass.isNullOrBlank()) {
+                storeFile = ksFile
+                storePassword = ksPass
+                keyAlias = kAlias
+                keyPassword = kPass
+            }
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
@@ -32,10 +38,10 @@ android {
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("release")
         }
         release {
-            signingConfig = signingConfigs.getByName("release")
+            val releaseSign = signingConfigs.getByName("release")
+            signingConfig = if (releaseSign.storeFile != null) releaseSign else signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

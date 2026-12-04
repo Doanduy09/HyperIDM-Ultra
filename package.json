@@ -1,6 +1,6 @@
 {
   "name": "duytai-downloader",
-  "version": "7.6.1",
+  "version": "7.7.0",
   "description": "Duytai 64-Bit — Multi-segment 64/128-thread download accelerator for Windows, macOS, and Android",
   "main": "server.js",
   "bin": {
@@ -13,7 +13,7 @@
     "start": "node server.js",
     "test": "node --test tests/core.test.js",
     "version:sync": "node scripts/sync-version.js",
-    "check": "node --check server.js && node --check engine.js && node --check idm-features.js && node --check clipboard-batch.js && node --check duytai-native-host.js && node --check cli.js && node scripts/sync-version.js --check"
+    "check": "node --check server.js && node --check engine.js && node --check idm-features.js && node --check clipboard-batch.js && node --check duytai-native-host.js && node --check cli.js && node --check extension/background.js && node --check extension/content.js && node --check extension/popup.js && node scripts/sync-version.js --check"
   },
   "license": "MIT"
 }

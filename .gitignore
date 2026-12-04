@@ -17,10 +17,12 @@ android/local.properties
 dist/
 *.apk
 *.dmg
+*.exe
 *.log
 *.pfx
 auth.token
 settings.json
 scheduler.json
+scheduler-config.json
 history.json
 

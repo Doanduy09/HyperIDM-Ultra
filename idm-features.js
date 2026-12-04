@@ -1,4 +1,4 @@
-// [VERIFIED-GOLDEN: part5-duytai-ssrf-scheduler-limiter | 2026-11-26 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: part5-duytai-ssrf-scheduler-limiter | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
 'use strict';
 /**
  * HyperIDM Ultra — IDM-parity+ feature pack (non-invasive: does NOT modify engine.js / server.js).
@@ -30,12 +30,12 @@ const CATEGORIES = {
     'lz', 'lzma', 'tlz', 'pak', 'par2', 'r00', 'r01', 'r02', 'r03', 'r04', 'r05', 'r06', 'r07',
     'r08', 'r09', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15', 'r16', 'r17', 'r18', 'r19', 'r20',
     's7z', 'sea', 'sit', 'sitx', 'tar', 'xz', 'txz', 'z', 'zst', 'tzst', '001', '002', '003',
-    'cpio', 'shar', 'zoo', 'arc', 'pak', 'pea', 'whl', 'nupkg', 'crx', 'xpi', 'torrent'
+    'cpio', 'shar', 'zoo', 'arc', 'pea', 'whl', 'nupkg', 'crx', 'xpi', 'torrent'
   ],
   Programs: [
     'exe', 'msi', 'msu', 'msix', 'msixbundle', 'appx', 'appxbundle', 'apk', 'apks', 'xapk', 'aab', 'ipa',
     'deb', 'rpm', 'pkg', 'mpkg', 'appimage', 'bat', 'cmd', 'ps1', 'vbs', 'sh', 'run', 'jar', 'war', 'ear',
-    'snap', 'flatpak', 'gadget', 'com', 'scr', 'gadget'
+    'snap', 'flatpak', 'gadget', 'com', 'scr'
   ],
   Video: [
     '3gp', '3g2', 'asf', 'avi', 'f4v', 'flv', 'm2ts', 'mts', 'm4v', 'mkv', 'mov', 'mp4', 'mpe', 'mpeg',
@@ -57,7 +57,7 @@ const CATEGORIES = {
   Firmware_ISO: [
     'ipsw', 'iso', 'img', 'dmg', 'bin', 'cue', 'mdf', 'mds', 'nrg', 'ccd', 'daa', 'vhd', 'vhdx',
     'vmdk', 'vdi', 'qcow', 'qcow2', 'wim', 'esd', 'swm', 'ova', 'ovf', 'hex', 'uf2', 'elf', 'dfu',
-    'fw', 'rom', 'bios', 'cap', 'tar.md5', 'ffu', 'ota', 'pac', 'kdz', 'tot', 'pit', 'ops', 'nb0', ' sin'
+    'fw', 'rom', 'bios', 'cap', 'tar.md5', 'ffu', 'ota', 'pac', 'kdz', 'tot', 'pit', 'ops', 'nb0', 'sin'
   ]
 };
 const EXT_TO_CATEGORY = new Map();
@@ -105,12 +105,15 @@ function categorizeSaveDir(baseDir, url, fileName = '') {
   return path.join(baseDir, categorize({ fileName, url }));
 }
 
+const RELOCATE_RESERVED = new Set();
+
 async function uniquePath(p) {
-  if (!fs.existsSync(p)) return p;
+  const isBusy = (cand) => fs.existsSync(cand) || RELOCATE_RESERVED.has(cand.toLowerCase());
+  if (!isBusy(p)) return p;
   const dir = path.dirname(p), ext = path.extname(p), base = path.basename(p, ext);
   for (let i = 1; i < 1000; i++) {
     const c = path.join(dir, `${base} (${i})${ext}`);
-    if (!fs.existsSync(c)) return c;
+    if (!isBusy(c)) return c;
   }
   return path.join(dir, `${base}_${Date.now()}${ext}`);
 }
@@ -131,18 +134,24 @@ async function relocateToCategory(job, baseDir) {
   if (!managed || curDir === targetDir) return category;
   await fsp.mkdir(targetDir, { recursive: true });
   const dest = await uniquePath(path.join(targetDir, path.basename(job.filePath)));
+  const destKey = dest.toLowerCase();
+  RELOCATE_RESERVED.add(destKey);
   try {
-    await fsp.rename(job.filePath, dest);
-  } catch (e) {
-    if (e.code !== 'EXDEV') throw e;
-    await fsp.copyFile(job.filePath, dest);
-    await fsp.unlink(job.filePath);
+    try {
+      await fsp.rename(job.filePath, dest);
+    } catch (e) {
+      if (e.code !== 'EXDEV') throw e;
+      await fsp.copyFile(job.filePath, dest);
+      await fsp.unlink(job.filePath);
+    }
+    job.filePath = dest;
+    job.fileName = path.basename(dest);
+    job.saveDir = targetDir;
+    job.stateFilePath = `${dest}.hyper.json`;
+    return category;
+  } finally {
+    RELOCATE_RESERVED.delete(destKey);
   }
-  job.filePath = dest;
-  job.fileName = path.basename(dest);
-  job.saveDir = targetDir;
-  job.stateFilePath = `${dest}.hyper.json`;
-  return category;
 }
 
 // ───────────────────────── 2. Checksum Verifier ─────────────────────────
@@ -181,6 +190,14 @@ class ProgressiveHasher {
     this.offset = 0;
     this._busy = null;
     this._timer = null;
+    this._finalized = false;
+  }
+
+  reset() {
+    this.stop();
+    this.hash = crypto.createHash(this.algo);
+    this.offset = 0;
+    this._finalized = false;
   }
 
   _completedPrefix() {
@@ -222,11 +239,13 @@ class ProgressiveHasher {
   async finalize(totalBytes) {
     this.stop();
     if (this._busy) await this._busy.catch(() => {});
-    if (this.offset > 0 && this._completedPrefix() < this.offset) {
-      this.hash = crypto.createHash(this.algo); // segments were re-initialized: restart cleanly
+    if (this._finalized || (this.offset > 0 && this._completedPrefix() < this.offset)) {
+      this.hash = crypto.createHash(this.algo); // segments were re-initialized or restarted: hash cleanly
       this.offset = 0;
+      this._finalized = false;
     }
     await this.pump(totalBytes);
+    this._finalized = true;
     return this.hash.digest('hex');
   }
 }
@@ -236,7 +255,13 @@ function fetchJson(url, timeoutMs = 10000) {
     const req = https.get(url, { headers: { Accept: 'application/json', 'User-Agent': 'HyperIDM-Ultra' }, timeout: timeoutMs }, res => {
       let raw = '';
       res.setEncoding('utf8');
-      res.on('data', d => { raw += d; });
+      res.on('data', d => {
+        if (raw.length + d.length > 4 * 1024 * 1024) {
+          req.destroy(new Error('JSON response exceeded 4 MB limit'));
+          return;
+        }
+        raw += d;
+      });
       res.on('end', () => {
         if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode} ${url}`));
         try { resolve(JSON.parse(raw)); } catch (e) { reject(e); }
@@ -290,16 +315,30 @@ const EXPIRED_RE = /HTTP (401|403|404|410)\b/;
  */
 async function refreshJobUrl(job, newUrl, { force = false, resume = true } = {}) {
   if (!/^https?:\/\//i.test(newUrl || '')) throw new Error('URL mới không hợp lệ');
-  const meta = await job._probeUrl(newUrl);
+  const prevHeaders = { ...(job.headers || {}) };
+  const prevOrigin = job._headersOrigin;
+  let meta;
+  try {
+    meta = await job._probeUrl(newUrl);
+  } catch (err) {
+    job.headers = prevHeaders;
+    job._headersOrigin = prevOrigin;
+    throw err;
+  }
+  const restoreAndThrow = (msg) => {
+    job.headers = prevHeaders;
+    job._headersOrigin = prevOrigin;
+    throw new Error(msg);
+  };
   if (job.totalBytes > 0 && meta.totalBytes !== job.totalBytes) {
-    throw new Error(`Kích thước không khớp (cũ ${job.totalBytes} B, mới ${meta.totalBytes} B) — từ chối để bảo vệ dữ liệu đã tải`);
+    restoreAndThrow(`Kích thước không khớp (cũ ${job.totalBytes} B, mới ${meta.totalBytes} B) — từ chối để bảo vệ dữ liệu đã tải`);
   }
   if (!force) {
     const etagDiff = job.etag && meta.etag && job.etag.replace(/^W\//, '') !== meta.etag.replace(/^W\//, '');
     const lmDiff = job.lastModified && meta.lastModified && job.lastModified !== meta.lastModified;
-    if (etagDiff && lmDiff) throw new Error('ETag và Last-Modified đều khác — nội dung đã thay đổi (dùng force để bỏ qua)');
+    if (etagDiff || lmDiff) restoreAndThrow('ETag hoặc Last-Modified đã thay đổi — nội dung nguồn khác tệp cũ (dùng force để bỏ qua)');
   }
-  if (job.totalBytes > 0 && !meta.acceptRanges) throw new Error('Link mới không hỗ trợ Range — không thể tải tiếp');
+  if (job.totalBytes > 0 && !meta.acceptRanges) restoreAndThrow('Link mới không hỗ trợ Range — không thể tải tiếp');
 
   const wasRunning = job.status === 'downloading' || job.status === 'probing';
   const wasError = job.status === 'error';
@@ -521,13 +560,15 @@ class SpeedLimiter {
     for (const j of running) {
       const limited = this.globalBps > 0 || this.jobBps.has(j.id);
       for (const owner of collectOwners(j)) {
+        const segById = new Map();
+        for (const s of owner.segments) segById.set(s.id, s);
         for (const [segId, w] of owner.activeWorkers) {
           // Pause the IncomingMessage (not the raw socket: http's _read would resume it). Its buffer fills,
           // the parser stops reading the socket and TCP backpressure slows the server.
           const res = w.req && w.req.res;
           if (!res || res.destroyed) continue;
           live.add(res);
-          const seg = owner.segments.find(s => s.id === segId);
+          const seg = segById.get(segId);
           if (limited && seg) seg.slowTicks = 0; // throttling skews per-socket speed; don't flag stragglers
           if (hold.has(j)) {
             if (!res.isPaused()) res.pause();
@@ -589,6 +630,10 @@ function attachIdmFeatures(job, { baseDir, autoCategory = true, verify = true, e
   };
 
   const onUpdate = () => {
+    if (job.status === 'queued' || (job.status === 'resolving' && job.downloadedBytes === 0 && hasher && hasher.offset > 0)) {
+      if (hasher) hasher.reset();
+      lookupDone = null;
+    }
     if (verify && !lookupDone && job.status === 'downloading') lookupDone = resolveExpectation().catch(() => {});
     if (hasher) {
       if (job.status === 'paused' || job.status === 'canceled' || job.status === 'error') {
@@ -642,11 +687,32 @@ const netMod = require('net');
 const dnsMod = require('dns').promises;
 const { spawn: spawnProc } = require('child_process');
 
+function extractIpv4FromMappedV6(s) {
+  if (s.startsWith('::ffff:')) {
+    const tail = s.slice(7);
+    if (netMod.isIPv4(tail)) return tail;
+    const hexM = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(tail);
+    if (hexM) {
+      const hi = parseInt(hexM[1], 16);
+      const lo = parseInt(hexM[2], 16);
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  const fullMapped = /^(?:0{1,4}:){5}ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(s);
+  if (fullMapped) {
+    const hi = parseInt(fullMapped[1], 16);
+    const lo = parseInt(fullMapped[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return '';
+}
+
 function isPrivateIpAddress(ip) {
   const s = String(ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!s) return true;
-  if (s === '::1' || s === '::' || s.startsWith('fe80:') || s.startsWith('fc') || s.startsWith('fd')) return true;
-  const v4 = s.startsWith('::ffff:') ? s.slice(7) : s;
+  if (s === '::1' || s === '::' || /^(?:0{1,4}:){7}0{0,3}[01]$/.test(s)) return true;
+  if (/^(?:fe[89ab]|fc|fd|ff)[0-9a-f]{0,2}:/i.test(s)) return true;
+  const v4 = extractIpv4FromMappedV6(s) || s;
   if (netMod.isIPv4(v4)) {
     const p = v4.split('.').map(Number);
     if (p[0] === 0 || p[0] === 10 || p[0] === 127) return true;
@@ -654,6 +720,7 @@ function isPrivateIpAddress(ip) {
     if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
     if (p[0] === 192 && p[1] === 168) return true;
     if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    if (p[0] >= 224) return true;
     return false;
   }
   return netMod.isIP(s) === 0;
@@ -665,7 +732,7 @@ async function assertSafeRemoteUrl(rawUrl) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Chỉ hỗ trợ URL HTTP/HTTPS');
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
     throw new Error('Blocked internal hostname');
   }
@@ -941,10 +1008,8 @@ async function grabSiteLinks(pageUrl, { filterCategory = 'all', categories = nul
       fn = decodeURIComponent(path.posix.basename(u.pathname));
     } catch {}
     const ext = path.extname(fn).slice(1).toLowerCase();
-    let cat = categorize({ fileName: fn, url: abs });
-    if (cat === 'General' && ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif'].includes(ext)) {
-      cat = 'Images';
-    }
+    const isImageExt = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif', 'heic'].includes(ext);
+    const cat = isImageExt ? 'Images' : categorize({ fileName: fn, url: abs });
     discovered.set(abs, {
       url: abs,
       fileName: fn || 'link_download',
@@ -1086,6 +1151,7 @@ module.exports = {
   expandBatchPattern, DownloadQueue,
   SpeedLimiter,
   attachIdmFeatures,
+  isPrivateIpAddress,
   assertSafeRemoteUrl,
   previewZipArchive,
   grabSiteLinks,

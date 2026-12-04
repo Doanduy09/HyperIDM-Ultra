@@ -1,5 +1,5 @@
 #!/bin/bash
-# [VERIFIED-GOLDEN: part5-macos-universal-builder | 2026-11-26 | DO NOT MODIFY UNLESS TARGETED]
+# [VERIFIED-GOLDEN: part5-macos-universal-builder | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -61,8 +61,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Duytai</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>7.6.1</string>
-  <key>CFBundleVersion</key><string>761</string>
+  <key>CFBundleShortVersionString</key><string>7.7.0</string>
+  <key>CFBundleVersion</key><string>70700</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHumanReadableCopyright</key><string>Copyright © 2026 DOANDUY Software. All rights reserved.</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -83,16 +83,18 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
-echo "[3.5/4] Signing Duytai.app with Hardened Runtime & Entitlements..."
+echo "[3.5/4] Signing Duytai.app with Hardened Runtime & Minimal Entitlements..."
 ENTITLEMENTS="$SCRIPT_DIR/entitlements.plist"
 SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 if [ "$SIGN_ID" != "-" ]; then
-  codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS" --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"
+  codesign --force --options runtime --entitlements "$ENTITLEMENTS" --timestamp --sign "$SIGN_ID" "$APP_BUNDLE/Contents/MacOS/Duytai"
+  codesign --force --options runtime --entitlements "$ENTITLEMENTS" --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"
 else
-  codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS" --sign - "$APP_BUNDLE"
+  codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign - "$APP_BUNDLE/Contents/MacOS/Duytai"
+  codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign - "$APP_BUNDLE"
 fi
-codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+codesign --verify --strict --verbose=2 "$APP_BUNDLE"
 
 echo "[4/4] Packaging & Signing Universal DMG..."
 rm -f "$DMG_OUT"

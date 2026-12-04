@@ -1,4 +1,4 @@
-// [VERIFIED-GOLDEN: part5-core-automated-test-lab | 2026-11-26 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: part5-core-automated-test-lab | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -937,5 +937,219 @@ test('Red-team Round 2: non-range reset, legacy 64-bucket history drop, capped 2
     await capSrv.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
+});
+
+test('v7.7.0 regression: IPv6-mapped hex SSRF, ProgressiveHasher reset, Grabber Images, and cancel(false) preservation', async () => {
+  for (const blocked of [
+    'http://[::ffff:127.0.0.1]/secret',
+    'http://[::ffff:7f00:1]/secret',
+    'http://[::ffff:a9fe:a9fe]/latest/meta-data/',
+    'http://[::ffff:0a00:0001]/internal',
+    'http://[fe80::1]/link-local',
+    'http://[fc00::1]/ula'
+  ]) {
+    await assert.rejects(() => idmFeatures.assertSafeRemoteUrl(blocked), `Expected SSRF block for ${blocked}`);
+  }
+  assert.equal(idmFeatures.isPrivateIpAddress('::ffff:7f00:1'), true);
+  assert.equal(idmFeatures.isPrivateIpAddress('[::1]'), true);
+  assert.equal(idmFeatures.isPrivateIpAddress('2606:4700:4700::1111'), false);
+
+  const allowedV6 = await idmFeatures.assertSafeRemoteUrl('https://[2606:4700:4700::1111]/test.zip');
+  assert.equal(allowedV6.protocol, 'https:');
+
+  // ProgressiveHasher reset after finalize + cancel(false) preservation
+  const dir = makeTempDir('duytai-v77-cancel-');
+  try {
+    const f = path.join(dir, 'done.bin');
+    fs.writeFileSync(f, 'DONE_DATA', 'utf8');
+    const j = new DownloadJob({ id: 'done-1', url: 'https://93.184.216.34/done.bin', saveDir: dir, fileName: 'done.bin' });
+    j.filePath = f;
+    j.status = 'completed';
+
+    const hasher = new idmFeatures.ProgressiveHasher(j, 'sha256');
+    const d1 = await hasher.finalize(fs.statSync(f).size);
+    assert.equal(d1, crypto.createHash('sha256').update('DONE_DATA').digest('hex'));
+    hasher.reset();
+    fs.writeFileSync(f, 'SECOND_DATA', 'utf8');
+    const d2 = await hasher.finalize(fs.statSync(f).size);
+    assert.equal(d2, crypto.createHash('sha256').update('SECOND_DATA').digest('hex'));
+    assert.notEqual(d1, d2);
+
+    await j.cancel(false);
+    assert.equal(j.status, 'completed');
+    assert.equal(fs.existsSync(f), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('v7.7.0 regression: start+pause epoch race, server /api/health, /api/jobs/:id, checksum DTO, Firefox handshake, logo MIME & scheduler persistence', async () => {
+  const dir = makeTempDir('duytai-v77-srv-');
+  const dataDir = path.join(dir, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const histFile = path.join(dataDir, 'jobs-history.json');
+  const tokenFile = path.join(dataDir, 'auth.token');
+  const sampleFile = path.join(dir, 'sample.bin');
+  const payload = makePayload(256 * 1024);
+  const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');
+  fs.writeFileSync(sampleFile, payload);
+  fs.writeFileSync(histFile, JSON.stringify([{
+    id: 'chk-job-1',
+    url: 'https://93.184.216.34/sample.bin',
+    fileName: 'sample.bin',
+    filePath: sampleFile,
+    saveDir: dir,
+    status: 'completed',
+    totalBytes: payload.length,
+    downloadedBytes: payload.length
+  }]), 'utf8');
+
+  // 1) Rapid start()+pause() epoch cancellation test (no GC FileHandle leak)
+  const rangeSrv = await startRangeServer(payload);
+  const raceJob = new DownloadJob({ id: 'epoch-race', url: rangeSrv.url, saveDir: dir, fileName: 'race.bin', maxConnections: 4 });
+  raceJob.start();
+  await raceJob.pause();
+  assert.equal(raceJob.status, 'paused');
+  assert.equal(raceJob.fileHandle, null);
+
+  // 2) Server v7.7.0 endpoints
+  const srvPort = await getFreePort();
+  const serverProc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+    env: {
+      ...process.env,
+      HYPER_IDM_PORT: String(srvPort),
+      DUYTAI_DATA_DIR: dataDir,
+      HYPER_IDM_HISTORY_FILE: histFile,
+      DUYTAI_TOKEN_FILE: tokenFile
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  try {
+    let token = '';
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(tokenFile)) {
+        token = fs.readFileSync(tokenFile, 'utf8').trim();
+        if (token) {
+          try {
+            const h = await fetch(`http://127.0.0.1:${srvPort}/api/health`, {
+              headers: { 'X-Duytai-Token': token, 'X-Duytai-Extension': '1' }
+            });
+            if (h.status === 200) break;
+          } catch {}
+        }
+      }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(token.length >= 32, 'Token must exist');
+
+    // /api/health + extensionConnected + revision
+    const healthRes = await fetch(`http://127.0.0.1:${srvPort}/api/health`, {
+      headers: { 'X-Duytai-Token': token, 'X-Duytai-Extension': '1' }
+    });
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.ok, true);
+    assert.equal(typeof health.revision, 'number');
+    assert.equal(health.extensionConnected, true);
+
+    // /api/jobs/:id
+    const singleRes = await fetch(`http://127.0.0.1:${srvPort}/api/jobs/chk-job-1`, {
+      headers: { 'X-Duytai-Token': token }
+    });
+    assert.equal(singleRes.status, 200);
+    const singleData = await singleRes.json();
+    assert.equal(singleData.job.id, 'chk-job-1');
+
+    // /api/jobs/:id/checksum writes job.idm.checksum
+    const chkRes = await fetch(`http://127.0.0.1:${srvPort}/api/jobs/chk-job-1/checksum`, {
+      method: 'POST',
+      headers: { 'X-Duytai-Token': token, 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(chkRes.status, 200);
+    const chkData = await chkRes.json();
+    assert.equal(chkData.ok, true);
+    assert.equal(chkData.sha256, expectedSha);
+    const afterChk = await (await fetch(`http://127.0.0.1:${srvPort}/api/jobs/chk-job-1`, {
+      headers: { 'X-Duytai-Token': token }
+    })).json();
+    assert.equal(afterChk.job.idm.checksum.status, 'computed');
+    assert.equal(afterChk.job.idm.checksum.actual, expectedSha);
+
+    // Handshake accepts ONLY pinned Duytai Chrome extension ID and rejects arbitrary moz-extension origins (Firefox uses pinned Native Messaging)
+    const trustedRes = await fetch(`http://127.0.0.1:${srvPort}/api/auth/handshake`, {
+      method: 'POST',
+      headers: { Origin: 'chrome-extension://knpgakkbngbpcijjehpjflnflccdlaon' }
+    });
+    assert.equal(trustedRes.status, 200);
+    const trustedData = await trustedRes.json();
+    assert.equal(trustedData.token, token);
+
+    const ffRes = await fetch(`http://127.0.0.1:${srvPort}/api/auth/handshake`, {
+      method: 'POST',
+      headers: { Origin: 'moz-extension://12345678-1234-1234-1234-1234567890ab' }
+    });
+    assert.equal(ffRes.status, 403);
+
+    // /logo.png MIME & security headers
+    const logoRes = await fetch(`http://127.0.0.1:${srvPort}/logo.png`);
+    assert.equal(logoRes.status, 200);
+    assert.match(logoRes.headers.get('content-type') || '', /^image\/png/i);
+    assert.equal(logoRes.headers.get('x-content-type-options'), 'nosniff');
+
+    // Scheduler persistence to scheduler-config.json
+    const schedRes = await fetch(`http://127.0.0.1:${srvPort}/api/scheduler`, {
+      method: 'POST',
+      headers: { 'X-Duytai-Token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ maxConcurrent: 6, onCompleteAction: 'open-folder', autoAntivirusScan: false })
+    });
+    assert.equal(schedRes.status, 200);
+    const persistedSched = JSON.parse(fs.readFileSync(path.join(dataDir, 'scheduler-config.json'), 'utf8'));
+    assert.equal(persistedSched.maxConcurrent, 6);
+    assert.equal(persistedSched.onCompleteAction, 'open-folder');
+    assert.equal(persistedSched.autoAntivirusScan, false);
+  } finally {
+    serverProc.kill();
+    await new Promise(r => serverProc.once('exit', r));
+    await rangeSrv.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('v7.7.0 regression: cli.js flags/error exit code and duytai-native-host allowWake=false', async () => {
+  const runProc = (script, args, stdinBuf = null) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [path.join(__dirname, '..', script), ...args], {
+      env: { ...process.env, HYPER_IDM_PORT: '19991', DUYTAI_DATA_DIR: os.tmpdir() },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    const out = [];
+    const err = [];
+    p.stdout.on('data', c => out.push(c));
+    p.stderr.on('data', c => err.push(c));
+    p.on('close', code => resolve({ code, stdout: Buffer.concat(out), stderr: Buffer.concat(err) }));
+    if (stdinBuf) p.stdin.write(stdinBuf);
+    p.stdin.end();
+  });
+
+  const helpRes = await runProc('cli.js', ['--help']);
+  assert.equal(helpRes.code, 0);
+  assert.match(helpRes.stdout.toString('utf8'), /Usage:/i);
+
+  const badUrlRes = await runProc('cli.js', ['ftp://invalid-scheme.example/file.zip']);
+  assert.equal(badUrlRes.code, 1);
+
+  // Native host framed message { action: 'get-token', allowWake: false } against closed port 19991
+  const payloadBuf = Buffer.from(JSON.stringify({ action: 'get-token', allowWake: false }), 'utf8');
+  const frame = Buffer.alloc(4 + payloadBuf.length);
+  frame.writeUInt32LE(payloadBuf.length, 0);
+  payloadBuf.copy(frame, 4);
+  const nhRes = await runProc('duytai-native-host.js', [], frame);
+  assert.equal(nhRes.code, 0);
+  assert.ok(nhRes.stdout.length >= 4, 'Expected framed native host reply');
+  const replyLen = nhRes.stdout.readUInt32LE(0);
+  const replyObj = JSON.parse(nhRes.stdout.subarray(4, 4 + replyLen).toString('utf8'));
+  assert.equal(typeof replyObj.ok, 'boolean');
 });
 // [/VERIFIED-GOLDEN]

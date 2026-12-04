@@ -2,6 +2,7 @@ package com.doanduy.duytai.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -34,21 +35,29 @@ class MainActivity : Activity() {
     private lateinit var jobsContainer: LinearLayout
     private lateinit var deleteSelectedBtn: Button
     private val selectedIds = linkedSetOf<String>()
-    private var pendingUrl: String? = null
+    private val pendingEnqueues = mutableListOf<Pair<String, Map<String, String>>>()
+    private var observeJob: Job? = null
 
     private val serviceConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as DownloadForegroundService.LocalBinder
             isBound = true
             observeEngine(binder.engine)
-            pendingUrl?.let {
-                pendingUrl = null
-                binder.engine.enqueue(it, selectedThreads(), startImmediately = true)
+            if (pendingEnqueues.isNotEmpty()) {
+                val queued = pendingEnqueues.toList()
+                pendingEnqueues.clear()
+                ensureForegroundServiceStarted()
+                for ((url, hdrs) in queued) {
+                    binder.engine.enqueue(url, selectedThreads(), headers = hdrs, startImmediately = true)
+                }
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             isBound = false
+            engineRef = null
+            observeJob?.cancel()
+            observeJob = null
         }
     }
 
@@ -87,8 +96,24 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    private fun isValidHttpUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+    }
+
+    private fun enqueueOrQueue(url: String, headers: Map<String, String> = emptyMap()) {
+        val eng = engineRef
+        if (eng != null) {
+            ensureForegroundServiceStarted()
+            eng.enqueue(url, selectedThreads(), headers = headers, startImmediately = true)
+        } else {
+            pendingEnqueues.add(url to headers)
+        }
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        val isDeepLink = intent.action == Intent.ACTION_VIEW
         val extracted = when (intent.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
             Intent.ACTION_VIEW -> {
@@ -102,14 +127,18 @@ class MainActivity : Activity() {
             else -> null
         }?.trim()
 
-        if (!extracted.isNullOrBlank() && extracted.startsWith("http", ignoreCase = true)) {
-            urlInput.setText(extracted)
-            ensureForegroundServiceStarted()
-            val eng = engineRef
-            if (eng != null) {
-                eng.enqueue(extracted, selectedThreads(), startImmediately = true)
+        if (isValidHttpUrl(extracted)) {
+            val targetUrl = extracted!!
+            urlInput.setText(targetUrl)
+            if (isDeepLink) {
+                AlertDialog.Builder(this)
+                    .setTitle("Xác nhận tải liên kết ngoài")
+                    .setMessage("Bạn có muốn tải tệp từ liên kết này không?\n\n$targetUrl")
+                    .setPositiveButton("Tải ngay") { _, _ -> enqueueOrQueue(targetUrl) }
+                    .setNegativeButton("Hủy", null)
+                    .show()
             } else {
-                pendingUrl = extracted
+                enqueueOrQueue(targetUrl)
             }
         }
     }
@@ -167,16 +196,14 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             setOnClickListener {
                 val u = urlInput.text.toString().trim()
-                if (u.startsWith("http", ignoreCase = true)) {
-                    ensureForegroundServiceStarted()
-                    engineRef?.enqueue(u, selectedThreads(), startImmediately = true)
+                if (isValidHttpUrl(u)) {
+                    enqueueOrQueue(u)
                     urlInput.text.clear()
                 } else {
                     val clip = getClipboardUrl()
                     if (clip != null) {
                         urlInput.setText(clip)
-                        ensureForegroundServiceStarted()
-                        engineRef?.enqueue(clip, selectedThreads(), startImmediately = true)
+                        enqueueOrQueue(clip)
                     } else {
                         Toast.makeText(this@MainActivity, "Nhập URL hợp lệ (http/https)", Toast.LENGTH_SHORT).show()
                     }
@@ -245,19 +272,20 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_SNIFF && resultCode == RESULT_OK) {
             val captured = data?.getStringExtra(WebSnifferActivity.RESULT_URL)
-            if (!captured.isNullOrBlank()) {
+            if (isValidHttpUrl(captured)) {
                 val hdrs = mutableMapOf<String, String>()
-                data.getStringExtra(WebSnifferActivity.RESULT_COOKIE)?.takeIf { it.isNotBlank() }?.let { hdrs["Cookie"] = it }
-                data.getStringExtra(WebSnifferActivity.RESULT_USER_AGENT)?.takeIf { it.isNotBlank() }?.let { hdrs["User-Agent"] = it }
-                ensureForegroundServiceStarted()
-                engineRef?.enqueue(captured, selectedThreads(), headers = hdrs, startImmediately = true)
+                data?.getStringExtra(WebSnifferActivity.RESULT_COOKIE)?.takeIf { it.isNotBlank() }?.let { hdrs["Cookie"] = it }
+                data?.getStringExtra(WebSnifferActivity.RESULT_USER_AGENT)?.takeIf { it.isNotBlank() }?.let { hdrs["User-Agent"] = it }
+                data?.getStringExtra(WebSnifferActivity.RESULT_REFERER)?.takeIf { isValidHttpUrl(it) }?.let { hdrs["Referer"] = it }
+                enqueueOrQueue(captured!!, hdrs)
             }
         }
     }
 
     private fun observeEngine(engine: com.doanduy.duytai.core.DuytaiEngine) {
         engineRef = engine
-        uiScope.launch {
+        observeJob?.cancel()
+        observeJob = uiScope.launch {
             engine.jobList.collect { list ->
                 val agg = FormatCatalog.formatBytes(engine.aggregateSpeedBps) + "/s"
                 speedHeader.text = "Đang tải: ${engine.activeDownloadCount} • Tổng tốc độ: $agg • Hedge Wins: ${list.sumOf { it.hedgeWins }}"

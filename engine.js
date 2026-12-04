@@ -5,10 +5,12 @@ const net = require('net');
 const dns = require('dns').promises;
 const fs = require('fs');
 const fsp = require('fs').promises;
+const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+const { assertSafeRemoteUrl, isPrivateIpAddress } = require('./idm-features');
 
 // Bounded DNS + Edge Latency Pool Cache (30s TTL, max 200 hostnames)
 const DNS_POOL_CACHE = new Map();
@@ -256,17 +258,29 @@ class CloudResolver {
     return null;
   }
 
-  static async resolveMediaFire(urlStr) {
-    if (!urlStr || typeof urlStr !== 'string' || !/mediafire\.com\/file\//i.test(urlStr)) return null;
+  static async resolveMediaFire(urlStr, redirectCount = 0) {
+    if (!urlStr || typeof urlStr !== 'string' || redirectCount > 4) return null;
+    if (redirectCount === 0 && !/mediafire\.com\/file\//i.test(urlStr)) return null;
     try {
+      await assertSafeRemoteUrl(urlStr);
       return new Promise((resolve) => {
-        const req = https.get(urlStr, {
+        const parsed = new URL(urlStr);
+        const mod = parsed.protocol === 'https:' ? https : http;
+        const req = mod.get(urlStr, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
           },
           timeout: 8000
         }, res => {
+          if ([301, 302, 303, 307, 308].includes(res.statusCode || 0) && res.headers.location) {
+            res.resume();
+            try {
+              const nextUrl = new URL(res.headers.location, urlStr).toString();
+              CloudResolver.resolveMediaFire(nextUrl, redirectCount + 1).then(resolve).catch(() => resolve(null));
+            } catch { resolve(null); }
+            return;
+          }
           let html = '';
           res.on('data', d => { if (html.length < 500000) html += d; });
           res.on('end', () => {
@@ -405,7 +419,7 @@ function summarizeSegments(srcSegs, maxBuckets = 64, idOffset = 0) {
 const YT_PROBE_CACHE = new Map();
 
 /**
- * Duytai v7.5 — 64-Bit Core Engine (TitanFetch Architecture)
+ * Duytai v7.7 — 64-Bit Core Engine (TitanFetch Architecture)
  * - Smart URL Resolver:
  *   1) Auto-resolves ipsw.me/download/<device>/<build> via official IPSW API v4 -> Apple CDN direct firmware
  *   2) Auto-resolves YouTube / Streaming URLs via bundled yt-dlp -> Dual 64-thread Range Engine + FFmpeg zero-reencode muxing
@@ -457,8 +471,13 @@ class DownloadJob extends EventEmitter {
     this.id = options.id || crypto.randomUUID();
     this.url = options.url;
     this.finalUrl = options.url;
-    this.saveDir = options.saveDir || path.join(process.env.USERPROFILE || 'C:\\Users\\admin', 'Downloads');
+    this.saveDir = options.saveDir || path.join(os.homedir(), 'Downloads', 'Duytai');
     this.fileName = options.fileName || '';
+    this.enforceSafeUrl = Boolean(options.enforceSafeUrl);
+    this._rootIsPublic = false;
+    this._runEpoch = 0;
+    this._hlsAbortController = null;
+    this.lastTryTime = options.lastTryTime || '';
     this.maxConnections = Math.min(Math.max(parseInt(options.maxConnections || 64, 10), 1), 128);
     this.effectiveMaxConnections = this.maxConnections;
     this._targetMaxConnections = this.maxConnections;
@@ -573,6 +592,8 @@ class DownloadJob extends EventEmitter {
       elapsedMs: (this.status === 'downloading' || this.status === 'muxing') && this.startTime
         ? this.elapsedMs + (Date.now() - this.startTime)
         : this.elapsedMs,
+      endTime: this.endTime || 0,
+      lastTryTime: this.lastTryTime || '',
       stealCount: this.stealCount,
       recycleCount: this.recycleCount,
       speedHistory: this.speedHistory.slice(-40),
@@ -592,12 +613,32 @@ class DownloadJob extends EventEmitter {
     };
   }
 
+  _detectRootIsPublic(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false;
+      if (netIsIp(host)) return !isPrivateIpAddress(host);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _assertSubresourceSafe(targetUrl) {
+    if (!this.enforceSafeUrl && !this._rootIsPublic) return;
+    await assertSafeRemoteUrl(targetUrl);
+  }
+
   async start() {
     if (['downloading', 'probing', 'resolving', 'muxing', 'completed'].includes(this.status)) return;
+    const epoch = ++this._runEpoch;
     this.error = null;
     this._rateLimitUntil = 0;
     this._speedWindow = [];
     this._etaSpeedEwma = 0;
+    this.lastTryTime = new Date().toLocaleString('vi-VN');
+    this._rootIsPublic = this._detectRootIsPublic(this.finalUrl || this.url);
 
     // Fast in-memory resume for active YouTube dual-stream sub-jobs when signed URLs are still fresh (<5h)
     const ytAgeMs = this._ytUrlResolvedAt ? (Date.now() - this._ytUrlResolvedAt) : 0;
@@ -645,18 +686,20 @@ class DownloadJob extends EventEmitter {
 
     try {
       await fsp.mkdir(this.saveDir, { recursive: true });
+      if (epoch !== this._runEpoch) return;
 
       // 1. Check if URL is a Native HLS (.m3u8) Streaming Playlist
       if (this._isHlsManifestUrl(this.url)) {
         this.resolverType = 'hls';
         this.finalUrl = this.url;
-        await this._executeHlsMultiSegmentPipeline();
+        await this._executeHlsMultiSegmentPipeline(epoch);
         return;
       }
 
       // 2. Check if URL is a YouTube / Social Video Platform URL
       if (this._isYouTubeOrMediaUrl(this.url)) {
         await this._abortYoutubeSubJobs(false);
+        if (epoch !== this._runEpoch) return;
         this.resolverType = 'youtube';
         await this._executeYouTubeMultiStreamPipeline();
         return;
@@ -666,6 +709,7 @@ class DownloadJob extends EventEmitter {
       if (this._isIpswMeUrl(this.url)) {
         this.resolverType = 'ipsw';
         const resolved = await this._resolveIpswMeUrl(this.url);
+        if (epoch !== this._runEpoch) return;
         this.finalUrl = resolved.url;
         this.expectedSha1 = resolved.sha1sum || '';
         if (!this.fileName && resolved.fileName) {
@@ -675,6 +719,7 @@ class DownloadJob extends EventEmitter {
 
       // 3. Check if URL is a Cloud storage link (Google Drive, Dropbox, OneDrive, MediaFire, GitHub, GitLab, Hugging Face, Archive.org)
       const cloud = await CloudResolver.resolve(this.finalUrl || this.url);
+      if (epoch !== this._runEpoch) return;
       if (cloud && cloud.url) {
         this.resolverType = cloud.type;
         this.headers = stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, cloud.url);
@@ -691,6 +736,7 @@ class DownloadJob extends EventEmitter {
       let needFreshProbe = !this.filePath || this.segments.length === 0;
       if (!needFreshProbe && !this._journalLoaded && hasExistingJournal) {
         const loadedFromDisk = await this._tryLoadStateJournal();
+        if (epoch !== this._runEpoch) return;
         if (!loadedFromDisk) {
           this.segments = [];
           needFreshProbe = true;
@@ -703,10 +749,12 @@ class DownloadJob extends EventEmitter {
           this._probeUrl(preProbeUrl),
           this._resolveCdnPool(preProbeUrl)
         ]);
+        if (epoch !== this._runEpoch) return;
         this.finalUrl = meta.finalUrl;
         try {
           if (new URL(this.finalUrl).hostname !== new URL(preProbeUrl).hostname) {
             await this._resolveCdnPool(this.finalUrl);
+            if (epoch !== this._runEpoch) return;
           }
         } catch {}
         this.probeTotalBytes = meta.totalBytes || 0;
@@ -719,7 +767,7 @@ class DownloadJob extends EventEmitter {
 
         if (this._isHlsManifestUrl(this.finalUrl) || /mpegurl/i.test(this.mimeType || '')) {
           this.resolverType = 'hls';
-          await this._executeHlsMultiSegmentPipeline();
+          await this._executeHlsMultiSegmentPipeline(epoch);
           return;
         }
 
@@ -737,6 +785,10 @@ class DownloadJob extends EventEmitter {
           RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
         } else if (!this.filePath) {
           this.filePath = await this._resolveUniqueFilePath(path.join(this.saveDir, this.fileName));
+          if (epoch !== this._runEpoch) {
+            this._releaseReservedPath();
+            return;
+          }
         } else {
           RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
         }
@@ -744,17 +796,20 @@ class DownloadJob extends EventEmitter {
         this.stateFilePath = `${this.filePath}.hyper.json`;
 
         const resumed = await this._tryLoadStateJournal();
+        if (epoch !== this._runEpoch) return;
         if (!resumed) {
           this._initializeSegments();
           this._journalLoaded = true;
         }
       } else {
         await this._resolveCdnPool(this.finalUrl);
+        if (epoch !== this._runEpoch) return;
       }
 
       const preStat = this.segments.length > 0 && this.segments.every(s => s.status === 'completed') && fs.existsSync(this.filePath)
         ? await fsp.stat(this.filePath).catch(() => null)
         : null;
+      if (epoch !== this._runEpoch) return;
       if (preStat && (this.totalBytes <= 0 || preStat.size === this.totalBytes)) {
         this.status = 'downloading';
         await this._checkCompletion();
@@ -771,7 +826,8 @@ class DownloadJob extends EventEmitter {
         }
       }
 
-      await this._openAndPreallocateTargetFile(truncateExisting);
+      const opened = await this._openAndPreallocateTargetFile(truncateExisting, epoch);
+      if (!opened || epoch !== this._runEpoch) return;
 
       this.status = 'downloading';
       this._globalPendingWriteBytes = 0;
@@ -783,7 +839,7 @@ class DownloadJob extends EventEmitter {
       this._scheduleWorkers();
       this.emit('update', this.toJSON());
     } catch (err) {
-      if (this.status === 'paused' || this.status === 'canceled') return;
+      if (epoch !== this._runEpoch || this.status === 'paused' || this.status === 'canceled') return;
       this.status = 'error';
       this.error = err.message || String(err);
       this.currentSpeedBps = 0;
@@ -806,11 +862,22 @@ class DownloadJob extends EventEmitter {
     const apiUrl = `https://api.ipsw.me/v4/ipsw/${encodeURIComponent(identifier)}/${encodeURIComponent(buildid)}`;
 
     return new Promise((resolve, reject) => {
-      https.get(apiUrl, {
-        headers: { 'User-Agent': this.userAgent, 'Accept': 'application/json' }
+      const req = https.get(apiUrl, {
+        headers: { 'User-Agent': this.userAgent, 'Accept': 'application/json' },
+        timeout: 12000
       }, (res) => {
+        if ((res.statusCode || 0) < 200 || (res.statusCode || 0) >= 300) {
+          res.resume();
+          return reject(new Error(`IPSW API HTTP ${res.statusCode}`));
+        }
         let raw = '';
-        res.on('data', d => { raw += d.toString(); });
+        res.on('data', d => {
+          if (raw.length + d.length > 2 * 1024 * 1024) {
+            req.destroy(new Error('IPSW API response exceeded 2MB'));
+            return;
+          }
+          raw += d.toString();
+        });
         res.on('end', () => {
           try {
             const data = JSON.parse(raw);
@@ -825,7 +892,9 @@ class DownloadJob extends EventEmitter {
             reject(new Error(`Failed to parse IPSW API response: ${e.message}`));
           }
         });
-      }).on('error', reject);
+      });
+      req.on('timeout', () => req.destroy(new Error('IPSW API request timed out')));
+      req.on('error', reject);
     });
   }
 
@@ -837,8 +906,11 @@ class DownloadJob extends EventEmitter {
     return /^https?:\/\/(?:www\.|m\.|vt\.|vm\.)?(?:youtube\.com\/(?:watch|shorts|live)|youtu\.be\/|tiktok\.com\/.+|facebook\.com\/(?:watch|reel|[^/]+\/videos\/)|fb\.watch\/|vimeo\.com\/\d+|bilibili\.com\/video\/|dailymotion\.com\/video\/|twitch\.tv\/videos\/)/i.test(String(u || ''));
   }
 
-  _fetchBuffer(targetUrl, timeoutMs = 15000, redirectCount = 0, reqHeaders = null) {
-    if (redirectCount > 8) return Promise.reject(new Error('Too many redirects in HLS fetch'));
+  async _fetchBuffer(targetUrl, timeoutMs = 15000, redirectCount = 0, reqHeaders = null, signal = null) {
+    if (redirectCount > 8) throw new Error('Too many redirects in HLS fetch');
+    if (signal && signal.aborted) throw new Error('HLS fetch aborted');
+    await this._assertSubresourceSafe(targetUrl);
+    if (signal && signal.aborted) throw new Error('HLS fetch aborted');
     const parsed = new URL(targetUrl);
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
@@ -855,6 +927,13 @@ class DownloadJob extends EventEmitter {
       headers['Referer'] = `${parsed.protocol}//${parsed.host}/`;
     }
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        fn(val);
+      };
       const req = transport.request(targetUrl, {
         method: 'GET',
         agent: isHttps ? sharedHttpsAgent : sharedHttpAgent,
@@ -867,30 +946,47 @@ class DownloadJob extends EventEmitter {
           res.resume();
           const nextUrl = new URL(res.headers.location, targetUrl).toString();
           const nextHeaders = stripCrossOriginSensitiveHeaders(baseHeaders, safeUrlOrigin(targetUrl), nextUrl);
-          return this._fetchBuffer(nextUrl, timeoutMs, redirectCount + 1, nextHeaders).then(resolve).catch(reject);
+          return this._fetchBuffer(nextUrl, timeoutMs, redirectCount + 1, nextHeaders, signal)
+            .then(v => done(resolve, v), e => done(reject, e));
         }
         if (code < 200 || code >= 300) {
           res.resume();
-          return reject(new Error(`HTTP ${code}`));
+          return done(reject, new Error(`HTTP ${code}`));
         }
         const chunks = [];
         res.on('data', c => chunks.push(c));
-        res.on('end', () => resolve(Buffer.concat(chunks)));
-        res.on('error', reject);
+        res.on('end', () => done(resolve, Buffer.concat(chunks)));
+        res.on('error', e => done(reject, e));
       });
-      req.on('error', reject);
+      const onAbort = () => {
+        req.destroy(new Error('HLS fetch aborted'));
+        done(reject, new Error('HLS fetch aborted'));
+      };
+      req.on('error', e => done(reject, e));
       req.on('timeout', () => req.destroy(new Error('HLS segment timeout')));
+      if (signal) {
+        if (signal.aborted) return onAbort();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       req.end();
     });
   }
 
-  async _executeHlsMultiSegmentPipeline() {
+  async _executeHlsMultiSegmentPipeline(epoch = this._runEpoch) {
     this.status = 'probing';
     this.serverHeader = 'Duytai Native HLS 64-Thread Engine';
     this.emit('update', this.toJSON());
 
+    if (this._hlsAbortController) {
+      try { this._hlsAbortController.abort(); } catch {}
+    }
+    const ac = new AbortController();
+    this._hlsAbortController = ac;
+    const signal = ac.signal;
+
     let manifestUrl = this.finalUrl || this.url;
-    let manifestText = (await this._fetchBuffer(manifestUrl)).toString('utf8');
+    let manifestText = (await this._fetchBuffer(manifestUrl, 15000, 0, null, signal)).toString('utf8');
+    if (epoch !== this._runEpoch || signal.aborted) return;
 
     // 1. Resolve Master Playlist (#EXT-X-STREAM-INF) -> pick highest BANDWIDTH variant
     if (manifestText.includes('#EXT-X-STREAM-INF')) {
@@ -918,11 +1014,12 @@ class DownloadJob extends EventEmitter {
       if (bestVariant) {
         manifestUrl = bestVariant;
         this.finalUrl = bestVariant;
-        manifestText = (await this._fetchBuffer(manifestUrl)).toString('utf8');
+        manifestText = (await this._fetchBuffer(manifestUrl, 15000, 0, null, signal)).toString('utf8');
+        if (epoch !== this._runEpoch || signal.aborted) return;
       }
     }
 
-    // [VERIFIED-GOLDEN: part5-hls-rfc8216-aes128-ext-x-map | 2026-11-26 | DO NOT MODIFY UNLESS TARGETED]
+    // [VERIFIED-GOLDEN: part5-hls-rfc8216-aes128-ext-x-map | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
     // 2. Parse Media Playlist segments, fMP4 init map (#EXT-X-MAP), and AES-128 encryption keys
     const lines = manifestText.split(/\r?\n/);
     const segItems = [];
@@ -943,7 +1040,8 @@ class DownloadJob extends EventEmitter {
         const method = methodM ? methodM[1].toUpperCase() : 'NONE';
         if (method === 'AES-128' && uriM) {
           const keyUrl = new URL(uriM[1], manifestUrl).toString();
-          const keyBuf = await this._fetchBuffer(keyUrl);
+          const keyBuf = await this._fetchBuffer(keyUrl, 15000, 0, null, signal);
+          if (epoch !== this._runEpoch || signal.aborted) return;
           const ivHex = ivM ? ivM[1].slice(-32).padStart(32, '0') : '';
           const ivBuf = ivHex ? Buffer.from(ivHex, 'hex') : null;
           currentKey = { keyBuf, ivBuf };
@@ -991,9 +1089,16 @@ class DownloadJob extends EventEmitter {
     }
     if (!this.filePath) {
       this.filePath = await this._resolveUniqueFilePath(path.join(this.saveDir, this.fileName));
+    } else {
+      RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
     }
     this.fileName = path.basename(this.filePath);
     const rawTsPath = `${this.filePath}.hls.tmp`;
+
+    if (epoch !== this._runEpoch || signal.aborted) {
+      this._releaseReservedPath();
+      return;
+    }
 
     this.acceptRanges = true;
     this.status = 'downloading';
@@ -1042,10 +1147,17 @@ class DownloadJob extends EventEmitter {
     let flushChain = Promise.resolve();
     const flushOrderedChunks = () => {
       flushChain = flushChain.then(async () => {
+        if (fatalErr) return;
         while (reorderBuffer.has(nextWriteIndex)) {
           const chunk = reorderBuffer.get(nextWriteIndex);
           reorderBuffer.delete(nextWriteIndex);
-          await outHandle.write(chunk);
+          try {
+            await outHandle.write(chunk);
+          } catch (writeErr) {
+            fatalErr = writeErr;
+            try { ac.abort(); } catch {}
+            return;
+          }
           nextWriteIndex++;
         }
       });
@@ -1074,7 +1186,7 @@ class DownloadJob extends EventEmitter {
 
     try {
       const workers = Array.from({ length: concurrency }, async () => {
-        while (!fatalErr && this.status === 'downloading') {
+        while (!fatalErr && !signal.aborted && epoch === this._runEpoch && this.status === 'downloading') {
           const idx = cursor++;
           if (idx >= segItems.length) break;
           const item = segItems[idx];
@@ -1082,18 +1194,19 @@ class DownloadJob extends EventEmitter {
           segState.status = 'downloading';
 
           // Backpressure guard: if out-of-order buffer holds > 96 segments, pause worker briefly
-          while (idx - nextWriteIndex > 96 && !fatalErr && this.status === 'downloading') {
+          while (idx - nextWriteIndex > 96 && !fatalErr && !signal.aborted && this.status === 'downloading') {
             await new Promise(r => setTimeout(r, 40));
           }
 
           let success = false;
           for (let attempt = 0; attempt < 6; attempt++) {
-            if (fatalErr || this.status !== 'downloading') break;
+            if (fatalErr || signal.aborted || epoch !== this._runEpoch || this.status !== 'downloading') break;
             try {
-              const rawBuf = await this._fetchBuffer(item.url, 15000);
+              const rawBuf = await this._fetchBuffer(item.url, 15000, 0, null, signal);
               const plainBuf = decryptIfNeeded(rawBuf, item);
               reorderBuffer.set(idx, plainBuf);
               await flushOrderedChunks();
+              if (fatalErr) break;
               this.downloadedBytes += plainBuf.length;
               completedCount++;
               segState.current = segState.end + 1;
@@ -1101,11 +1214,14 @@ class DownloadJob extends EventEmitter {
               success = true;
               break;
             } catch (e) {
+              if (signal.aborted || epoch !== this._runEpoch) break;
               if (attempt === 5) fatalErr = e;
               else await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
             }
           }
-          if (!success && !fatalErr) fatalErr = new Error(`Failed HLS segment #${idx}`);
+          if (!success && !fatalErr && !signal.aborted && epoch === this._runEpoch) {
+            fatalErr = new Error(`Failed HLS segment #${idx}`);
+          }
         }
       });
 
@@ -1114,17 +1230,18 @@ class DownloadJob extends EventEmitter {
     } finally {
       clearInterval(hlsSpeedTimer);
       reorderBuffer.clear();
+      if (this._hlsAbortController === ac) this._hlsAbortController = null;
       await outHandle.close().catch(() => {});
     }
 
-    if (this.status === 'paused' || this.status === 'canceled') {
-      if (this.status === 'canceled') {
-        await fsp.unlink(rawTsPath).catch(() => {});
-      }
+    if (epoch !== this._runEpoch || this.status === 'paused' || this.status === 'canceled') {
+      await fsp.unlink(rawTsPath).catch(() => {});
+      this._releaseReservedPath();
       return;
     }
     if (fatalErr) {
       await fsp.unlink(rawTsPath).catch(() => {});
+      this._releaseReservedPath();
       throw fatalErr;
     }
 
@@ -1136,14 +1253,23 @@ class DownloadJob extends EventEmitter {
       this.emit('update', this.toJSON());
       const muxedOk = await new Promise((resolve) => {
         try {
-          execFile(ffmpeg, ['-y', '-loglevel', 'error', '-i', rawTsPath, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', this.filePath], {
+          const child = execFile(ffmpeg, ['-y', '-loglevel', 'error', '-i', rawTsPath, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', this.filePath], {
             maxBuffer: 16 * 1024 * 1024,
             timeout: 120000
-          }, (err) => resolve(!err && fs.existsSync(this.filePath)));
+          }, (err) => {
+            if (this._ytProc === child) this._ytProc = null;
+            resolve(!err && fs.existsSync(this.filePath));
+          });
+          this._ytProc = child;
         } catch {
           resolve(false);
         }
       });
+      if (epoch !== this._runEpoch || this.status === 'paused' || this.status === 'canceled') {
+        await fsp.unlink(rawTsPath).catch(() => {});
+        this._releaseReservedPath();
+        return;
+      }
       if (muxedOk) {
         await fsp.unlink(rawTsPath).catch(() => {});
       } else {
@@ -1160,6 +1286,7 @@ class DownloadJob extends EventEmitter {
       this.downloadedBytes = st.size;
     }
     updateHlsProgress();
+    this._releaseReservedPath();
     this.status = 'completed';
     this.endTime = Date.now();
     this.elapsedMs = this.endTime - this.startTime;
@@ -1459,6 +1586,7 @@ class DownloadJob extends EventEmitter {
       this.downloadedBytes = finalStat.size;
     }
 
+    this._releaseReservedPath();
     this.status = 'completed';
     this.endTime = Date.now();
     this.elapsedMs = this.endTime - this.startTime;
@@ -1472,12 +1600,17 @@ class DownloadJob extends EventEmitter {
   }
 
   async pause() {
-    if (!['downloading', 'probing', 'resolving'].includes(this.status)) return;
+    if (!['downloading', 'probing', 'resolving', 'muxing'].includes(this.status)) return;
+    this._runEpoch++;
     const wasResolvingPreSubJobs = this.resolverType === 'youtube' && (!this._ytSubJobs || this._ytSubJobs.length === 0);
-    if (wasResolvingPreSubJobs) {
+    if (wasResolvingPreSubJobs || this.status === 'muxing') {
       this._ytRunToken++;
     }
     this.status = 'paused';
+    if (this._hlsAbortController) {
+      try { this._hlsAbortController.abort(); } catch {}
+      this._hlsAbortController = null;
+    }
     if (this.startTime) {
       this.elapsedMs += Date.now() - this.startTime;
       this.startTime = 0;
@@ -1525,7 +1658,12 @@ class DownloadJob extends EventEmitter {
     if (!/^https?:\/\//i.test(this.url || '')) {
       throw new Error('Không thể tải lại từ đầu khi chưa có URL HTTP/HTTPS hợp lệ');
     }
+    this._runEpoch++;
     this.status = 'paused';
+    if (this._hlsAbortController) {
+      try { this._hlsAbortController.abort(); } catch {}
+      this._hlsAbortController = null;
+    }
     if (this._rateLimitTimer) {
       clearTimeout(this._rateLimitTimer);
       this._rateLimitTimer = null;
@@ -1584,6 +1722,11 @@ class DownloadJob extends EventEmitter {
 
   async cancel(deleteFile = true, options = {}) {
     const prevStatus = this.status;
+    this._runEpoch++;
+    if (this._hlsAbortController) {
+      try { this._hlsAbortController.abort(); } catch {}
+      this._hlsAbortController = null;
+    }
     const wasActive = ['downloading', 'probing', 'resolving', 'muxing'].includes(prevStatus);
     const hasCustomTrash = Boolean(deleteFile && options && typeof options.moveToTrashFn === 'function');
     if (wasActive) {
@@ -1609,10 +1752,12 @@ class DownloadJob extends EventEmitter {
     }
     await this._cleanupHandles();
 
-    const baseFile = this.filePath || (this.saveDir && this.fileName ? path.join(this.saveDir, this.fileName) : '');
+    const baseFile = this.filePath || '';
     const journalsToDelete = [
       this.stateFilePath,
       baseFile ? `${baseFile}.hyper.json` : '',
+      baseFile ? `${baseFile}.hyper.json.tmp` : '',
+      baseFile ? `${baseFile}.hls.tmp` : '',
       baseFile ? `${baseFile}.video.tmp.hyper.json` : '',
       baseFile ? `${baseFile}.audio.tmp.hyper.json` : ''
     ].filter(Boolean);
@@ -1651,8 +1796,8 @@ class DownloadJob extends EventEmitter {
         if (fs.existsSync(jp)) await fsp.unlink(jp).catch(() => {});
       }
     } else {
-      this.status = 'canceled';
       if (prevStatus !== 'completed') {
+        this.status = 'canceled';
         for (const jp of journalsToDelete) {
           if (fs.existsSync(jp)) await fsp.unlink(jp).catch(() => {});
         }
@@ -1663,6 +1808,10 @@ class DownloadJob extends EventEmitter {
 
   async _probeUrl(targetUrl, redirectCount = 0, reqHeaders = null) {
     if (redirectCount > 10) throw new Error('Too many redirects');
+    if (redirectCount === 0 && !this._rootIsPublic) {
+      this._rootIsPublic = this._detectRootIsPublic(targetUrl);
+    }
+    await this._assertSubresourceSafe(targetUrl);
     const parsed = new URL(targetUrl);
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
@@ -2020,14 +2169,21 @@ class DownloadJob extends EventEmitter {
     }
   }
 
-  async _openAndPreallocateTargetFile(truncateExisting = false) {
-    if (this.fileHandle) {
-      try { await this.fileHandle.close(); } catch {}
-      this.fileHandle = null;
+  async _openAndPreallocateTargetFile(truncateExisting = false, epoch = this._runEpoch) {
+    const prev = this.fileHandle;
+    this.fileHandle = null;
+    if (prev) {
+      try { await prev.close(); } catch {}
     }
+    if (epoch !== this._runEpoch) return false;
+
     const exists = fs.existsSync(this.filePath);
     const shouldCreateFresh = !exists || truncateExisting;
-    this.fileHandle = await fsp.open(this.filePath, shouldCreateFresh ? 'w+' : 'r+');
+    const fh = await fsp.open(this.filePath, shouldCreateFresh ? 'w+' : 'r+');
+    if (epoch !== this._runEpoch) {
+      try { await fh.close(); } catch {}
+      return false;
+    }
 
     if (shouldCreateFresh && this.totalBytes > 0) {
       if (process.platform === 'win32') {
@@ -2044,10 +2200,20 @@ class DownloadJob extends EventEmitter {
           }
         });
       }
+      if (epoch !== this._runEpoch) {
+        try { await fh.close(); } catch {}
+        return false;
+      }
       try {
-        await this.fileHandle.truncate(this.totalBytes);
+        await fh.truncate(this.totalBytes);
       } catch {}
     }
+    if (epoch !== this._runEpoch) {
+      try { await fh.close(); } catch {}
+      return false;
+    }
+    this.fileHandle = fh;
+    return true;
   }
 
   _scheduleWorkers() {
@@ -3079,20 +3245,25 @@ class DownloadJob extends EventEmitter {
     }
   }
 
-  async _cleanupHandles() {
-    this._stopTelemetryLoop();
+  _releaseReservedPath() {
     if (this.filePath) {
       const key = this.filePath.toLowerCase();
       if (RESERVED_TARGET_PATHS.get(key) === this.id) RESERVED_TARGET_PATHS.delete(key);
     }
-    if (this.fileHandle) {
+  }
+
+  async _cleanupHandles() {
+    this._stopTelemetryLoop();
+    this._releaseReservedPath();
+    const fh = this.fileHandle;
+    this.fileHandle = null;
+    if (fh) {
       try {
         if (this.totalBytes > 0 && this.totalBytes <= 512 * 1024 * 1024) {
-          await this.fileHandle.datasync().catch(() => {});
+          await fh.datasync().catch(() => {});
         }
-        await this.fileHandle.close();
+        await fh.close();
       } catch {}
-      this.fileHandle = null;
     }
   }
 
@@ -3163,50 +3334,49 @@ class DownloadJob extends EventEmitter {
   }
 
   async _tryLoadStateJournal() {
-    const targetPath = fs.existsSync(this.stateFilePath)
-      ? this.stateFilePath
-      : (fs.existsSync(`${this.stateFilePath}.tmp`) ? `${this.stateFilePath}.tmp` : '');
-    if (!targetPath || !fs.existsSync(this.filePath)) {
+    if (!fs.existsSync(this.filePath)) {
       return false;
     }
-    try {
-      const raw = await fsp.readFile(targetPath, 'utf8');
-      const data = JSON.parse(raw);
-      if (!Array.isArray(data.segments) || data.segments.length === 0) return false;
-      if (data.acceptRanges === false) return false;
-      if (this.totalBytes > 0 && data.totalBytes !== this.totalBytes) return false;
-      if (this.totalBytes <= 0 && data.totalBytes > 0) this.totalBytes = data.totalBytes;
-      if (data.probeTotalBytes > 0) this.probeTotalBytes = data.probeTotalBytes;
-      if (this.etag && data.etag && data.etag !== this.etag) return false;
-      if (this.lastModified && data.lastModified && data.lastModified !== this.lastModified) return false;
+    const candidates = [this.stateFilePath, `${this.stateFilePath}.tmp`].filter(p => p && fs.existsSync(p));
+    for (const targetPath of candidates) {
+      try {
+        const raw = await fsp.readFile(targetPath, 'utf8');
+        const data = JSON.parse(raw);
+        if (!Array.isArray(data.segments) || data.segments.length === 0) continue;
+        if (data.acceptRanges === false) return false;
+        if (this.totalBytes > 0 && data.totalBytes !== this.totalBytes) return false;
+        if (this.totalBytes <= 0 && data.totalBytes > 0) this.totalBytes = data.totalBytes;
+        if (data.probeTotalBytes > 0) this.probeTotalBytes = data.probeTotalBytes;
+        if (this.etag && data.etag && data.etag !== this.etag) return false;
+        if (this.lastModified && data.lastModified && data.lastModified !== this.lastModified) return false;
 
-      if (!this.etag && data.etag) this.etag = data.etag;
-      if (!this.lastModified && data.lastModified) this.lastModified = data.lastModified;
-      if (typeof data.acceptRanges === 'boolean') this.acceptRanges = data.acceptRanges;
+        if (!this.etag && data.etag) this.etag = data.etag;
+        if (!this.lastModified && data.lastModified) this.lastModified = data.lastModified;
+        if (typeof data.acceptRanges === 'boolean') this.acceptRanges = data.acceptRanges;
 
-      this.segments = data.segments.map(s => {
-        const resumeCur = typeof s.committed === 'number'
-          ? Math.max(s.start, Math.min(s.current, s.committed))
-          : s.current;
-        return {
-          id: s.id,
-          start: s.start,
-          current: resumeCur,
-          committed: resumeCur,
-          end: s.end,
-          status: resumeCur > s.end && s.end >= 0 ? 'completed' : 'pending',
-          speedBps: 0,
-          ip: '',
-          retries: 0,
-          bytesInWindow: 0
-        };
-      });
-      this.downloadedBytes = this.segments.reduce((acc, s) => acc + Math.max(0, s.current - s.start), 0);
-      this._journalLoaded = true;
-      return true;
-    } catch {
-      return false;
+        this.segments = data.segments.map(s => {
+          const resumeCur = typeof s.committed === 'number'
+            ? Math.max(s.start, Math.min(s.current, s.committed))
+            : s.current;
+          return {
+            id: s.id,
+            start: s.start,
+            current: resumeCur,
+            committed: resumeCur,
+            end: s.end,
+            status: resumeCur > s.end && s.end >= 0 ? 'completed' : 'pending',
+            speedBps: 0,
+            ip: '',
+            retries: 0,
+            bytesInWindow: 0
+          };
+        });
+        this.downloadedBytes = this.segments.reduce((acc, s) => acc + Math.max(0, s.current - s.start), 0);
+        this._journalLoaded = true;
+        return true;
+      } catch {}
     }
+    return false;
   }
 
   _inferFileName(urlStr) {
@@ -3352,6 +3522,23 @@ class DownloadJob extends EventEmitter {
     }
     YT_PROBE_CACHE.set(cleanUrl, { ts: Date.now(), data });
     return data;
+  }
+
+  static async resolveYoutubeDirectUrl(url, videoQuality = 'best', timeoutMs = 12000) {
+    const cleanUrl = String(url || '').trim();
+    const ytdlp = findBinary('yt-dlp.exe');
+    const qKey = normalizeVideoQuality(videoQuality);
+    const fmt = YT_QUALITY_FORMATS[qKey] || YT_QUALITY_FORMATS.best;
+    return new Promise((resolve) => {
+      execFile(ytdlp, ['--no-warnings', '--no-playlist', '-f', fmt, '--get-url', cleanUrl], {
+        maxBuffer: 4 * 1024 * 1024,
+        timeout: timeoutMs
+      }, (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        const firstUrl = stdout.split(/\r?\n/).map(s => s.trim()).find(s => /^https?:\/\//i.test(s));
+        resolve(firstUrl || null);
+      });
+    });
   }
 }
 

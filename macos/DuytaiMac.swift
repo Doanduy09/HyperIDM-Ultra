@@ -3,11 +3,10 @@ import WebKit
 import Foundation
 
 @main
-@MainActor
 final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
-    private var window: NSWindow!
-    private var webView: WKWebView!
-    private var statusItem: NSStatusItem!
+    private var window: NSWindow?
+    private var webView: WKWebView?
+    private var statusItem: NSStatusItem?
     private var serverProcess: Process?
     private var clipboardTimer: Timer?
     private var sigTermSource: DispatchSourceSignal?
@@ -16,6 +15,10 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private let serverPort: Int = Int(ProcessInfo.processInfo.environment["HYPER_IDM_PORT"] ?? "17890") ?? 17890
     private var coreDir: String = ""
     private let dataDir: String = NSHomeDirectory() + "/Library/Application Support/Duytai"
+    private var isServerReady: Bool = false
+    private var pendingSchemeUrls: [URL] = []
+    private var lastInterceptCount: Int = 0
+    private var healthPollInFlight: Bool = false
 
     private let mediaExts: Set<String> = [
         "3gp","7z","aac","ace","aif","apk","arj","asf","avi","bin","bz2","dmg",
@@ -30,7 +33,9 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         let delegate = DuytaiMacApp()
         app.delegate = delegate
         app.setActivationPolicy(.regular)
-        app.run()
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -56,6 +61,10 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
+        if !isServerReady || window == nil {
+            pendingSchemeUrls.append(contentsOf: urls)
+            return
+        }
         for url in urls {
             handleCustomScheme(url)
         }
@@ -88,8 +97,9 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             "/usr/bin/node"
         ]
         let nvmRoot = NSHomeDirectory() + "/.nvm/versions/node"
-        if let vers = try? FileManager.default.contentsOfDirectory(atPath: nvmRoot).sorted() {
-            for v in vers.reversed() {
+        if let vers = try? FileManager.default.contentsOfDirectory(atPath: nvmRoot)
+            .sorted(by: { $0.localizedStandardCompare($1) == .orderedDescending }) {
+            for v in vers {
                 candidates.append("\(nvmRoot)/\(v)/bin/node")
             }
         }
@@ -122,7 +132,7 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         var env = ProcessInfo.processInfo.environment
         env["HYPER_IDM_PORT"] = String(serverPort)
         env["DUYTAI_DATA_DIR"] = dataDir
-        env["HYPER_IDM_HISTORY_FILE"] = (dataDir as NSString).appendingPathComponent("history.json")
+        env["HYPER_IDM_HISTORY_FILE"] = (dataDir as NSString).appendingPathComponent("jobs-history.json")
         let extraPath = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
         env["PATH"] = extraPath
         proc.environment = env
@@ -191,40 +201,46 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     }
 
     private func setupStatusBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "⚡Duytai"
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "⚡Duytai"
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Mở Duytai Downloader", action: #selector(showMainWindowAction), keyEquivalent: "o"))
         menu.addItem(NSMenuItem(title: "Tải link từ Clipboard", action: #selector(pasteFromClipboardAction), keyEquivalent: "v"))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Thoát Duytai", action: #selector(quitAppAction), keyEquivalent: "q"))
-        statusItem.menu = menu
+        item.menu = menu
+        statusItem = item
     }
 
     private func setupMainWindow() {
         let rect = NSRect(x: 0, y: 0, width: 1240, height: 820)
-        window = NSWindow(
+        let win = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Duytai Downloader — macOS Native (64/128 Threads)"
-        window.center()
+        win.isReleasedWhenClosed = false
+        win.title = "Duytai Downloader — macOS Native (64/128 Threads)"
+        win.center()
 
         let cfg = WKWebViewConfiguration()
+        #if DEBUG
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
-        webView = WKWebView(frame: rect, configuration: cfg)
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.autoresizingMask = [.width, .height]
-        window.contentView = webView
-        window.makeKeyAndOrderFront(nil)
+        #endif
+        let wv = WKWebView(frame: rect, configuration: cfg)
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.autoresizingMask = [.width, .height]
+        win.contentView = wv
+        win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        window = win
+        webView = wv
     }
 
     private func waitAndLoadUI() {
-        let targetURL = URL(string: "http://127.0.0.1:\(serverPort)")!
+        guard let targetURL = URL(string: "http://127.0.0.1:\(serverPort)") else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var serverReady = false
             for _ in 0..<40 {
@@ -237,8 +253,17 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             let ready = serverReady
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                self.isServerReady = ready
                 if ready {
-                    self.webView.load(URLRequest(url: targetURL))
+                    self.webView?.load(URLRequest(url: targetURL))
+                    if !self.pendingSchemeUrls.isEmpty {
+                        let queued = self.pendingSchemeUrls
+                        self.pendingSchemeUrls.removeAll()
+                        for u in queued {
+                            self.handleCustomScheme(u)
+                        }
+                        self.showMainWindow()
+                    }
                 } else {
                     let diagHtml = """
                     <!doctype html><html lang="vi"><head><meta charset="utf-8"><style>
@@ -246,24 +271,30 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                     .card{max-width:620px;margin:40px auto;background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:24px}
                     h2{color:#0284c7;margin-top:0} code{background:#f1f5f9;padding:3px 6px;border-radius:4px}
                     </style></head><body><div class="card">
-                    <h2>⚡ Duytai Downloader v7.5 — Cần Node.js Runtime</h2>
+                    <h2>⚡ Duytai Downloader v7.7.0 — Cần Node.js Runtime</h2>
                     <p>Không tìm thấy hoặc không thể khởi chạy máy chủ Node.js cục bộ tại cổng <code>\(self.serverPort)</code>.</p>
-                    <p>Vui lòng cài đặt Node.js 22+ trên macOS (ví dụ: <code>brew install node</code> hoặc tải từ <code>https://nodejs.org</code>), sau đó khởi động lại ứng dụng <b>Duytai.app</b>.</p>
+                    <p>Vui lòng cài đặt Node.js 22.5+ trên macOS (ví dụ: <code>brew install node</code> hoặc tải từ <code>https://nodejs.org</code>), sau đó khởi động lại ứng dụng <b>Duytai.app</b>.</p>
                     </div></body></html>
                     """
-                    self.webView.loadHTMLString(diagHtml, baseURL: nil)
+                    self.webView?.loadHTMLString(diagHtml, baseURL: nil)
                 }
             }
         }
     }
 
     private func startClipboardMonitor() {
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkClipboardForDownloadableUrl()
-                self?.pollInterceptQueue()
-            }
-        }
+        clipboardTimer = Timer.scheduledTimer(
+            timeInterval: 1.5,
+            target: self,
+            selector: #selector(clipboardTimerFired),
+            userInfo: nil,
+            repeats: true
+        )
+    }
+
+    @objc private func clipboardTimerFired() {
+        checkClipboardForDownloadableUrl()
+        pollInterceptFocusHint()
     }
 
     private func checkClipboardForDownloadableUrl() {
@@ -289,46 +320,66 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         }
     }
 
-    private func pollInterceptQueue() {
-        guard let qURL = URL(string: "http://127.0.0.1:\(serverPort)/api/intercept-queue") else { return }
-        var req = URLRequest(url: qURL)
+    // Bring main window forward when browser extension sends an intercept; WebView SSE handles the full modal with headers & videoQuality
+    private func pollInterceptFocusHint() {
+        guard isServerReady, !healthPollInFlight else { return }
+        guard let healthURL = URL(string: "http://127.0.0.1:\(serverPort)/api/health") else { return }
+        healthPollInFlight = true
+        var req = URLRequest(url: healthURL)
         req.timeoutInterval = 1.0
         let tok = readAuthToken()
         if !tok.isEmpty { req.setValue(tok, forHTTPHeaderField: "X-Duytai-Token") }
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            defer { DispatchQueue.main.async { self?.healthPollInFlight = false } }
             guard let self = self,
                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let items = obj["items"] as? [[String: Any]], !items.isEmpty else { return }
-            let pairs: [(String, String)] = items.compactMap { item in
-                guard let u = item["url"] as? String, !u.isEmpty else { return nil }
-                return (u, (item["source"] as? String) ?? "Browser Extension")
-            }
-            guard !pairs.isEmpty else { return }
+                  let count = obj["interceptCount"] as? Int else { return }
             DispatchQueue.main.async {
-                self.showMainWindow()
-                for (u, src) in pairs {
-                    self.enqueueDownload(urlString: u, source: src)
+                if count > self.lastInterceptCount {
+                    self.showMainWindow()
+                    self.webView?.evaluateJavaScript("window.drainPendingIntercepts && window.drainPendingIntercepts()", completionHandler: nil)
                 }
+                self.lastInterceptCount = count
             }
         }.resume()
     }
 
+    private func isValidHttpUrl(_ raw: String) -> Bool {
+        guard let parsed = URL(string: raw),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = parsed.host, !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     private func handleCustomScheme(_ url: URL) {
+        var candidate: String? = nil
         if let comp = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let target = comp.queryItems?.first(where: { $0.name == "url" })?.value {
-            enqueueDownload(urlString: target, source: "macOS URL Scheme")
+            candidate = target.trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
-            let raw = url.absoluteString.replacingOccurrences(of: "duytai://", with: "")
-            if raw.hasPrefix("http") {
-                enqueueDownload(urlString: raw, source: "macOS URL Scheme")
-            }
+            let raw = url.absoluteString.replacingOccurrences(of: "duytai://", with: "", options: .caseInsensitive)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            candidate = raw
+        }
+        guard let validUrl = candidate, isValidHttpUrl(validUrl) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Duytai Downloader — Xác nhận tải liên kết ngoài"
+        alert.informativeText = "Bạn có muốn tải tệp từ liên kết này không?\n\(validUrl)"
+        alert.addButton(withTitle: "Tải ngay")
+        alert.addButton(withTitle: "Hủy")
+        if alert.runModal() == .alertFirstButtonReturn {
+            enqueueDownload(urlString: validUrl, source: "macOS URL Scheme")
         }
     }
 
     private func enqueueDownload(urlString: String, source: String) {
-        guard let apiURL = URL(string: "http://127.0.0.1:\(serverPort)/api/jobs") else { return }
+        guard isValidHttpUrl(urlString),
+              let apiURL = URL(string: "http://127.0.0.1:\(serverPort)/api/jobs") else { return }
         var req = URLRequest(url: apiURL)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -342,6 +393,27 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         URLSession.shared.dataTask(with: req).resume()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.evaluateJavaScript("window.drainPendingIntercepts && window.drainPendingIntercepts()", completionHandler: nil)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = (url.scheme ?? "").lowercased()
+        let host = (url.host ?? "").lowercased()
+        if scheme == "about" || ((scheme == "http" || scheme == "https") && (host == "127.0.0.1" || host == "localhost")) {
+            decisionHandler(.allow)
+            return
+        }
+        if scheme == "http" || scheme == "https" {
+            NSWorkspace.shared.open(url)
+        }
+        decisionHandler(.cancel)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
@@ -377,13 +449,13 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     @objc private func showMainWindowAction() { showMainWindow() }
 
     private func showMainWindow() {
-        window.makeKeyAndOrderFront(nil)
+        window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func pasteFromClipboardAction() {
         if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           str.hasPrefix("http") {
+           isValidHttpUrl(str) {
             enqueueDownload(urlString: str, source: "Menu Paste")
             showMainWindow()
         }

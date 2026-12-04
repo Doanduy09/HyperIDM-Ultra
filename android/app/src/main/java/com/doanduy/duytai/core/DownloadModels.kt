@@ -25,7 +25,8 @@ data class SegmentState(
     @Volatile var ip: String = "",
     @Volatile var retries: Int = 0,
     @Volatile var lastDataAt: Long = System.currentTimeMillis(),
-    @Volatile var hedging: Boolean = false
+    @Volatile var hedging: Boolean = false,
+    @Volatile var generation: Int = 0
 )
 
 data class DownloadJobState(
@@ -90,10 +91,22 @@ object FormatCatalog {
     }
 
     fun sanitizeFileName(raw: String?): String {
-        val clean = (raw ?: "download_${System.currentTimeMillis()}.bin")
+        val fallback = "download_${System.currentTimeMillis()}.bin"
+        val cleaned = (raw ?: fallback)
+            .replace(Regex("""[\u0000-\u001F\u007F]"""), "")
             .replace(Regex("""[\\/:*?"<>|]"""), "_")
             .trim()
-        return if (clean.isBlank()) "download_${System.currentTimeMillis()}.bin" else clean
+            .trim('.')
+            .trim()
+        if (cleaned.isBlank() || cleaned == "." || cleaned == "..") return fallback
+        if (cleaned.length <= 200) return cleaned
+        val dot = cleaned.lastIndexOf('.')
+        return if (dot > 0 && cleaned.length - dot <= 16) {
+            val ext = cleaned.substring(dot)
+            cleaned.substring(0, 200 - ext.length) + ext
+        } else {
+            cleaned.substring(0, 200)
+        }
     }
 
     fun newId(): String = "dt-" + UUID.randomUUID().toString().substring(0, 8)

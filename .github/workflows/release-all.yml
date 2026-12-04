@@ -1,4 +1,4 @@
-# [VERIFIED-GOLDEN: multi-os-release-pipeline | 2026-11-26 | DO NOT MODIFY UNLESS TARGETED]
+# [VERIFIED-GOLDEN: multi-os-release-pipeline | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
 name: Build & Release Duytai Cross-Platform (Windows + macOS + Android)
 
 on:
@@ -13,13 +13,13 @@ on:
         default: false
         type: boolean
       release_tag:
-        description: 'Tag phát hành tùy chọn khi chạy thủ công (vd: v7.6.0)'
+        description: 'Tag phát hành tùy chọn khi chạy thủ công (vd: v7.7.0)'
         required: false
         default: ''
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
@@ -55,11 +55,25 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      - name: Ensure Release Keystore, Run Unit Tests & Assemble Signed Release APK
+      - name: Configure Keystore, Run Unit Tests & Assemble Signed Release APK
         working-directory: android
+        env:
+          DUYTAI_KEYSTORE_BASE64: ${{ secrets.DUYTAI_KEYSTORE_BASE64 }}
+          DUYTAI_KEYSTORE_PASSWORD: ${{ secrets.DUYTAI_KEYSTORE_PASSWORD }}
+          DUYTAI_KEY_ALIAS: ${{ secrets.DUYTAI_KEY_ALIAS }}
+          DUYTAI_KEY_PASSWORD: ${{ secrets.DUYTAI_KEY_PASSWORD }}
         run: |
-          if [ ! -f app/duytai-release.jks ]; then
-            keytool -genkeypair -v -keystore app/duytai-release.jks -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 10000 -alias duytai -storepass "DuytaiSign#2026" -keypass "DuytaiSign#2026" -dname "CN=DOANDUY Software (Duytai 64-Bit), OU=Mobile Engineering, O=DOANDUY Software, L=Ho Chi Minh, ST=HCM, C=VN"
+          if [ -n "${DUYTAI_KEYSTORE_BASE64:-}" ]; then
+            echo "$DUYTAI_KEYSTORE_BASE64" | base64 -d > app/duytai-release.jks
+            export DUYTAI_KEYSTORE_PATH="duytai-release.jks"
+          else
+            echo "::warning::DUYTAI_KEYSTORE_BASE64 not set; generating ephemeral CI keystore (configure DUYTAI_KEYSTORE_BASE64 secret for persistent APK upgrade signatures)."
+            EPHEM_PASS="$(openssl rand -hex 16)"
+            export DUYTAI_KEYSTORE_PATH="duytai-release.jks"
+            export DUYTAI_KEYSTORE_PASSWORD="$EPHEM_PASS"
+            export DUYTAI_KEY_ALIAS="duytai"
+            export DUYTAI_KEY_PASSWORD="$EPHEM_PASS"
+            keytool -genkeypair -v -keystore app/duytai-release.jks -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 10000 -alias duytai -storepass "$EPHEM_PASS" -keypass "$EPHEM_PASS" -dname "CN=DOANDUY Software (Duytai 64-Bit), OU=Mobile Engineering, O=DOANDUY Software, L=Ho Chi Minh, ST=HCM, C=VN"
           fi
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease --no-daemon
@@ -84,8 +98,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Run Automated Core Test Suite, Compile & Authenticode-Sign Windows Binaries
+      - name: Run Automated Core Test Suite, Compile & Package Windows Binaries
         shell: powershell
+        env:
+          DUYTAI_WIN_PFX_BASE64: ${{ secrets.DUYTAI_WIN_PFX_BASE64 }}
+          DUYTAI_WIN_PFX_PASSWORD: ${{ secrets.DUYTAI_WIN_PFX_PASSWORD }}
+          DUYTAI_TIMESTAMP_URL: ${{ secrets.DUYTAI_TIMESTAMP_URL }}
         run: |
           npm run check
           if ($LASTEXITCODE -ne 0) { throw "Core syntax / version check failed" }
@@ -101,7 +119,7 @@ jobs:
           $stage = Join-Path $env:TEMP "duytai_stage_ci"
           Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path "$stage\public", "$stage\extension", "$stage\assets" -Force | Out-Null
-          foreach ($f in @("package.json","engine.js","server.js","idm-features.js","clipboard-batch.js","cli.js","duytai-native-host.js","HyperIDM.cs","app.manifest","Sign-Duytai.ps1","Duytai-CodeSigning.cer","Install-HyperIDM.ps1","Install-HyperIDM.bat","Duytai.exe","HyperIDM.exe")) {
+          foreach ($f in @("package.json","engine.js","server.js","idm-features.js","clipboard-batch.js","cli.js","duytai-native-host.js","HyperIDM.cs","app.manifest","Install-HyperIDM.ps1","Install-HyperIDM.bat","Duytai.exe","HyperIDM.exe")) {
               if (Test-Path $f) { Copy-Item $f "$stage\$f" -Force }
           }
           Copy-Item "public\*" "$stage\public" -Recurse -Force
@@ -121,12 +139,13 @@ jobs:
           path: |
             Duytai.exe
             Duytai-Setup.exe
-            Duytai-CodeSigning.cer
 
   publish-release:
     needs: [build-macos, build-android, build-windows]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -141,6 +160,10 @@ jobs:
           PKG_VER=$(node -p "require('./package.json').version")
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
+            if [ "$TAG" != "v${PKG_VER}" ]; then
+              echo "Tag $TAG does not match package.json version v${PKG_VER}" >&2
+              exit 1
+            fi
           elif [ -n "${INPUT_TAG:-}" ]; then
             TAG="$INPUT_TAG"
           else
@@ -151,7 +174,6 @@ jobs:
           cp \
             artifacts/Duytai-Windows/Duytai-Setup.exe \
             artifacts/Duytai-Windows/Duytai.exe \
-            artifacts/Duytai-Windows/Duytai-CodeSigning.cer \
             artifacts/Duytai-macOS-Universal/Duytai-macOS-Universal.dmg \
             artifacts/Duytai-Android-APK/Duytai-Android.apk \
             artifacts/Duytai-Android-APK/Duytai-Browser-Extension.zip \
@@ -163,11 +185,11 @@ jobs:
           NOTES_FILE="release_notes.md"
           cat > "$NOTES_FILE" << EOF
           ## ⚡ Duytai ${TAG} — Cross-Platform 64/128-Thread Download Accelerator
-          - **Windows 10/11 x64**: \`Duytai-Setup.exe\` (1-Click Signed Installer + Native Browser Host) & \`Duytai.exe\` (Standalone Signed Portable)
+          - **Windows 10/11 x64**: \`Duytai-Setup.exe\` (1-Click Installer + Native Browser Host + \`duytai-cli\`) & \`Duytai.exe\` (Standalone Portable)
           - **macOS Universal (Apple Silicon M1–M4 + Intel)**: \`Duytai-macOS-Universal.dmg\` (Hardened Runtime + Core Bundle + Clipboard Batch + CLI)
           - **Android 8.0+ (SDK 35)**: \`Duytai-Android.apk\` (V1–V4 Signed Release APK)
           - **Browser Integration (Chrome / Edge / Cốc Cốc / Brave / Firefox)**: \`Duytai-Browser-Extension.zip\` (Manifest V3 v${PKG_VER})
-          - **Engine Highlights**: Native HLS \`.m3u8\` 64-Thread Segment Engine, Zero-RTT Warm-Socket Reuse, 25ms Fast CDN Failover, Dynamic Work-Stealing, Zero-Rebuild In-Place Write, \`SHA256SUMS.txt\` Verified.
+          - **v${PKG_VER} Highlights**: Zero-idle-SSD-wear async read-only browser watcher, <0.2% idle CPU desktop host, closed-Shadow-DOM MV3 extension security hardening, IPv6-mapped SSRF & redirect guards, persistent scheduler & auto-update check, \`SHA256SUMS.txt\` verified.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

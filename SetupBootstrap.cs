@@ -2,8 +2,11 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Duytai 64-Bit Universal Setup")]
@@ -11,33 +14,50 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DOANDUY Software")]
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
-[assembly: AssemblyVersion("7.6.1.0")]
-[assembly: AssemblyFileVersion("7.6.1.0")]
-[assembly: AssemblyInformationalVersion("7.6.1")]
+[assembly: AssemblyVersion("7.7.0.0")]
+[assembly: AssemblyFileVersion("7.7.0.0")]
+[assembly: AssemblyInformationalVersion("7.7.0")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDMSetup
 {
     internal static class SetupProgram
     {
-        [STAThread]
-        private static void Main()
+        private static void ShutdownRunningDaemon()
         {
-            string installDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                @"Programs\Duytai"
-            );
-            Directory.CreateDirectory(installDir);
-
-            // 0. Stop running Duytai.exe before extracting so binaries are never locked
             try
             {
-                Process[] running = Process.GetProcessesByName("Duytai");
+                string dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Duytai");
+                string tokenFile = Path.Combine(dataDir, "auth.token");
+                string token = File.Exists(tokenFile) ? File.ReadAllText(tokenFile, Encoding.UTF8).Trim() : "";
+                if (string.IsNullOrEmpty(token)) return;
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:17890/api/shutdown");
+                req.Method = "POST";
+                req.Timeout = 1500;
+                req.ReadWriteTimeout = 1500;
+                req.ContentType = "application/json";
+                req.Headers["X-Duytai-Token"] = token;
+                byte[] body = Encoding.UTF8.GetBytes("{}");
+                req.ContentLength = body.Length;
+                using (Stream s = req.GetRequestStream()) s.Write(body, 0, body.Length);
+                using (WebResponse resp = req.GetResponse()) { }
+                Thread.Sleep(400);
+            }
+            catch { }
+        }
+
+        private static void StopProcessesByName(string name)
+        {
+            try
+            {
+                int myPid = Process.GetCurrentProcess().Id;
+                Process[] running = Process.GetProcessesByName(name);
                 for (int i = 0; i < running.Length; i++)
                 {
                     try
                     {
-                        if (running[i].Id != Process.GetCurrentProcess().Id)
+                        if (running[i].Id != myPid)
                         {
                             running[i].Kill();
                             running[i].WaitForExit(2000);
@@ -48,8 +68,24 @@ namespace HyperIDMSetup
                 }
             }
             catch { }
+        }
+
+        [STAThread]
+        private static void Main()
+        {
+            string installDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                @"Programs\Duytai"
+            );
+            Directory.CreateDirectory(installDir);
+
+            // 0. Gracefully shut down Node daemon & stop running desktop processes before extracting
+            ShutdownRunningDaemon();
+            StopProcessesByName("Duytai");
+            StopProcessesByName("HyperIDM");
 
             // 1. Extract embedded payload.zip resource into %LOCALAPPDATA%\Programs\Duytai with Zip-Slip protection
+            bool extractedPayload = false;
             try
             {
                 string canonicalRoot = Path.GetFullPath(installDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar);
@@ -83,27 +119,32 @@ namespace HyperIDMSetup
                                 }
                             }
                         }
+                        extractedPayload = true;
                     }
                 }
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Không thể giải nén gói cài đặt Duytai: " + ex.Message, "Duytai Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("Không thể giải nén gói cài đặt Duytai: " + ex.Message, "Duytai Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
             }
 
-            // 2. Run Install-HyperIDM.ps1 (from baseDir if present, otherwise from extracted installDir)
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string ps1 = Path.Combine(baseDir, "Install-HyperIDM.ps1");
-            if (!File.Exists(ps1))
+            // 2. Always execute trusted Install-HyperIDM.ps1 from extracted installDir (prevents CWE-426 hijack in Downloads\)
+            string ps1 = Path.Combine(installDir, "Install-HyperIDM.ps1");
+            if (!extractedPayload && !File.Exists(ps1))
             {
-                ps1 = Path.Combine(installDir, "Install-HyperIDM.ps1");
+                ps1 = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Install-HyperIDM.ps1");
             }
+
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string psExe = Path.Combine(winDir, @"System32\WindowsPowerShell\v1.0\powershell.exe");
+            if (!File.Exists(psExe)) psExe = "powershell.exe";
 
             if (File.Exists(ps1))
             {
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
-                    FileName = "powershell.exe",
+                    FileName = psExe,
                     Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + "\"",
                     WorkingDirectory = Path.GetDirectoryName(ps1),
                     UseShellExecute = false
@@ -116,6 +157,7 @@ namespace HyperIDMSetup
                         if (p.ExitCode != 0)
                         {
                             MessageBox.Show("Trình cài đặt trả về mã trạng thái: " + p.ExitCode, "Duytai Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
                         }
                     }
                 }
@@ -129,12 +171,14 @@ namespace HyperIDMSetup
             }
             if (File.Exists(installedExe))
             {
-                Process.Start(new ProcessStartInfo
+                string explorerExe = Path.Combine(winDir, "explorer.exe");
+                if (!File.Exists(explorerExe)) explorerExe = "explorer.exe";
+                using (Process launched = Process.Start(new ProcessStartInfo
                 {
-                    FileName = "explorer.exe",
+                    FileName = explorerExe,
                     Arguments = "\"" + installedExe + "\"",
-                    UseShellExecute = true
-                });
+                    UseShellExecute = false
+                })) { }
             }
         }
     }

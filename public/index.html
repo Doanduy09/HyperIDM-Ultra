@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Duytai Downloader v7.5 — Cross-Platform 64/128-Thread Engine</title>
+  <title>Duytai Downloader v7.7.0 — Cross-Platform 64/128-Thread Engine</title>
   <link rel="icon" type="image/png" href="/logo.png" />
   <style>
     :root[data-theme="light"] {
@@ -1076,6 +1076,18 @@
       background: var(--accent-hover);
     }
 
+    .btn-std.danger {
+      background: var(--red);
+      color: #fff;
+      border-color: var(--red);
+    }
+
+    .btn-std.danger:hover {
+      background: #b91c1c;
+      color: #fff;
+      border-color: #b91c1c;
+    }
+
     .form-row {
       margin-bottom: 10px;
     }
@@ -1386,15 +1398,15 @@
           <thead>
             <tr>
               <th style="width: 32px; text-align:center;"><input type="checkbox" id="chkSelectAllRows" onchange="toggleSelectAllRows(this.checked)" title="Chọn / Bỏ chọn tất cả" /></th>
-              <th style="width: 22%;">Tên tệp</th>
+              <th style="width: 19%;">Tên tệp</th>
               <th style="width: 9%;">Thể loại</th>
               <th style="width: 8%;">Kích thước</th>
-              <th style="width: 17%;">Trạng thái</th>
+              <th style="width: 15%;">Trạng thái</th>
               <th style="width: 8%;">Thời gian còn lại</th>
               <th style="width: 9%;">Tốc độ truyền</th>
               <th style="width: 7%;">Số luồng</th>
               <th style="width: 9%;">Thử tải lần cuối</th>
-              <th style="width: 9%;">Mã băm / Thao tác</th>
+              <th style="width: 14%;">Mã băm / Thao tác</th>
             </tr>
           </thead>
           <tbody id="jobsTableBody">
@@ -1427,7 +1439,7 @@
   <div class="modal-backdrop" id="progressModalBackdrop">
     <div class="idm-dialog">
       <div class="dialog-titlebar">
-        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.5</span>
+        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.7.0</span>
         <button class="dialog-close" onclick="closeProgressDialog()">✕</button>
       </div>
 
@@ -1618,7 +1630,7 @@
   <div class="modal-backdrop" id="optionsModalBackdrop">
     <div class="idm-dialog" style="width: 560px;">
       <div class="dialog-titlebar">
-        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.5</span>
+        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.7.0</span>
         <button class="dialog-close" onclick="closeModal('optionsModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -1657,7 +1669,7 @@
   <div class="modal-backdrop" id="compareModalBackdrop">
     <div class="idm-dialog" style="width: 760px;">
       <div class="dialog-titlebar">
-        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.5</span>
+        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.7.0</span>
         <button class="dialog-close" onclick="closeModal('compareModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -1733,7 +1745,7 @@
         <div id="grabberResults" style="max-height:260px; overflow:auto; border:1px solid var(--border-main); border-radius:4px; padding:6px; background:var(--bg-quickbar);"></div>
       </div>
       <div class="dialog-footer">
-        <button class="btn-std" onclick="toggleGrabberSelectAll(true)">✔ Chọn tất cả</button>
+        <button class="btn-std" id="grabberToggleAllBtn" onclick="toggleGrabberSelectAll()">☐ Bỏ chọn tất cả</button>
         <div style="display:flex; gap:6px;">
           <button class="btn-std primary" onclick="queueGrabbedLinks()">🚀 Tải các mục đã chọn</button>
           <button class="btn-std" onclick="closeModal('grabberModalBackdrop')">Đóng</button>
@@ -1766,12 +1778,12 @@
 
   <!-- MODAL: DELETE CHOICE (1. Xóa khỏi Duytai | 2. Xóa thẳng vào Thùng rác) -->
   <div class="modal-backdrop" id="deleteChoiceModalBackdrop">
-    <div class="modal-card" style="width: 500px;">
+    <div class="idm-dialog" style="width: 500px;">
       <div class="dialog-titlebar">
         <span>🗑️ Tùy chọn Xóa tệp — Duytai 64-Bit</span>
         <button class="dialog-close" onclick="closeModal('deleteChoiceModalBackdrop')">✕</button>
       </div>
-      <div class="modal-body" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="dialog-body" style="display:flex; flex-direction:column; gap:10px;">
         <div id="deleteChoiceTitle" style="font-size:13px; font-weight:700; color:var(--text-main);">Bạn đang chọn xóa mục đã đánh dấu:</div>
         <div id="deleteChoicePreview" style="font-size:11.5px; color:var(--text-sub); background:var(--bg-panel); border:1px solid var(--border-soft); border-radius:6px; padding:8px 10px; line-height:1.5; white-space:pre-line;"></div>
         <div style="font-size:12px; font-weight:600; color:var(--text-main); margin-top:2px;">Vui lòng chọn hình thức xóa:</div>
@@ -1799,6 +1811,9 @@
     let activeDialogJobId = null;
     let currentCategory = 'all';
     let autoCaptureEnabled = true;
+    let pendingInterceptMeta = null;
+    const queuedIntercepts = [];
+    let lastGlobalLimitBps = 0;
     const globalSpeedHistory = new Array(45).fill(0);
     const knownJobIds = new Set();
     let initialSnapshotLoaded = false;
@@ -1863,9 +1878,9 @@
     }
 
     function formatBytes(bytes) {
-      if (!bytes || bytes <= 0) return '0 B';
+      if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '0 B';
       const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-      const i = Math.floor(Math.log(bytes) / Math.log(1024));
+      const i = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log(bytes) / Math.log(1024))));
       return (bytes / Math.pow(1024, i)).toFixed(i >= 2 ? 2 : 1) + ' ' + units[i];
     }
 
@@ -1891,7 +1906,12 @@
     }
 
     function inferJobCategory(job) {
-      if (job.idm && job.idm.category) return job.idm.category;
+      const rawCat = job.idm && job.idm.category;
+      if (typeof rawCat === 'string' && rawCat) return rawCat;
+      if (rawCat && typeof rawCat === 'object') {
+        const extracted = rawCat.category || rawCat.folder;
+        if (typeof extracted === 'string' && extracted) return extracted;
+      }
       const fn = String(job.fileName || '').toLowerCase();
       const u = String(job.url || '').toLowerCase();
       if (/\.(ipsw|iso|img|dmg|bin|wim)$/.test(fn) || u.includes('ipsw.me')) return 'Firmware_ISO';
@@ -1986,9 +2006,15 @@
     }
 
     function toggleRowCheckbox(jobId, checked) {
-      if (checked) selectedJobIds.add(jobId);
-      else selectedJobIds.delete(jobId);
-      selectedJobId = jobId;
+      if (checked) {
+        selectedJobIds.add(jobId);
+        selectedJobId = jobId;
+      } else {
+        selectedJobIds.delete(jobId);
+        if (selectedJobId === jobId) {
+          selectedJobId = selectedJobIds.size > 0 ? Array.from(selectedJobIds)[0] : null;
+        }
+      }
       lastAnchorId = jobId;
       renderGrid();
     }
@@ -2061,7 +2087,7 @@
         }
       }
 
-      filtered.forEach(job => {
+      filtered.forEach((job, rowIdx) => {
         const cat = inferJobCategory(job);
         const ico = getFileIconSpec(job.fileName, cat);
         const isChecked = selectedJobIds.has(job.id);
@@ -2075,33 +2101,38 @@
           : (job.status === 'completed' ? formatSpeed(avgBps) : '--');
         const fillCls = job.status === 'paused' ? 'paused' : (job.status === 'error' ? 'error' : '');
         const chk = (job.idm && job.idm.checksum) ? job.idm.checksum : null;
+        const chkAlgo = chk ? String(chk.algo || chk.algorithm || 'HASH').toUpperCase() : '';
         let chkText = '';
-        if (chk && chk.status === 'ok') chkText = `✔ ${chk.algo.toUpperCase()}`;
+        if (chk && (chk.status === 'ok' || chk.status === 'verified' || chk.status === 'computed')) chkText = `✔ ${chkAlgo}`;
         else if (chk && chk.status === 'verifying') chkText = `⏳ Hash...`;
         else if (chk && chk.status === 'mismatch') chkText = `⚠ Lệch Hash`;
 
         const lastTry = job.lastTryTime
           ? new Date(job.lastTryTime).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
           : '--';
-        const safeId = escapeHtml(job.id);
         const safeStatusLabel = escapeHtml(statusVi[job.status] || job.status);
         const safeChkText = escapeHtml(chkText);
         const progWidth = Math.max(0, Math.min(100, Number(job.progress || 0)));
+        const isActiveJob = job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing';
+        const rowSig = `${isChecked}|${isSel}|${job.fileName}|${cat}|${job.totalBytes}|${job.status}|${prog}|${job.etaSeconds}|${speedText}|${activeSegs}/${segs.length || job.maxConnections || 64}|${lastTry}|${chkText}`;
 
         let tr = existingRows.get(job.id);
         if (!tr) {
           tr = document.createElement('tr');
-          tr.setAttribute('data-job-id', job.id);
+          tr.dataset.jobId = job.id;
           tr.title = "Giữ Ctrl/Shift hoặc tích ô vuông để chọn nhiều tệp • Nhấn đúp để mở tiến trình";
-          tbody.appendChild(tr);
           existingRows.set(job.id, tr);
         }
+        const refNode = tbody.children[rowIdx] || null;
+        if (refNode !== tr) {
+          tbody.insertBefore(tr, refNode);
+        }
 
+        if (tr.dataset.renderSig === rowSig) return;
+        tr.dataset.renderSig = rowSig;
         tr.className = isSel;
-        tr.onclick = (e) => selectRow(safeId, e);
-        tr.ondblclick = () => onRowDoubleClick(safeId);
         tr.innerHTML = `
-            <td style="text-align:center;" onclick="event.stopPropagation()"><input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleRowCheckbox('${safeId}', this.checked)" /></td>
+            <td style="text-align:center;" data-no-row-select="1"><input type="checkbox" class="row-select-chk" ${isChecked ? 'checked' : ''} /></td>
             <td>
               <div class="file-cell">
                 <span class="ext-icon ${escapeHtml(ico.cls)}">${escapeHtml(ico.text)}</span>
@@ -2122,21 +2153,54 @@
             <td style="font-weight:700; color:${job.status === 'downloading' ? 'var(--green)' : 'var(--text-sub)'};">${speedText}</td>
             <td><b>${activeSegs > 0 ? activeSegs + '/' : ''}${segs.length || job.maxConnections || 64}</b></td>
             <td style="color:var(--text-muted);">${lastTry}</td>
-            <td onclick="event.stopPropagation()">
+            <td data-no-row-select="1">
               <div class="row-mini-actions">
                 ${safeChkText ? `<span style="font-size:10.5px; color:var(--green); font-weight:700; margin-right:3px;">${safeChkText}</span>` : ''}
-                <button class="mini-btn" onclick="openProgressDialog('${safeId}')" title="Mở Hộp thoại Tiến trình IDM">📊</button>
-                ${job.status === 'downloading'
-                  ? `<button class="mini-btn" onclick="jobAction('${safeId}', 'pause')" title="Tạm dừng">⏸</button>`
-                  : (job.status !== 'completed' ? `<button class="mini-btn" onclick="jobAction('${safeId}', 'resume')" title="Tiếp tục">▶</button>` : `<button class="mini-btn" onclick="jobAction('${safeId}', 'open-file')" title="Mở tệp">🚀</button>`)}
-                <button class="mini-btn" onclick="restartSingleJob('${safeId}')" title="Tải lại từ đầu (0 bytes)">🔄</button>
-                <button class="mini-btn" onclick="jobAction('${safeId}', 'open-folder')" title="Mở thư mục">📂</button>
-                <button class="mini-btn" onclick="openDeleteChoiceModal(['${safeId}'])" title="Xóa khỏi Duytai hoặc cho vào Thùng rác">🗑️</button>
+                <button class="mini-btn" data-action="progress" title="Mở Hộp thoại Tiến trình IDM">📊</button>
+                ${isActiveJob
+                  ? `<button class="mini-btn" data-action="pause" title="Tạm dừng">⏸</button>`
+                  : (job.status !== 'completed' ? `<button class="mini-btn" data-action="resume" title="Tiếp tục">▶</button>` : `<button class="mini-btn" data-action="open-file" title="Mở tệp">🚀</button>`)}
+                <button class="mini-btn" data-action="restart" title="Tải lại từ đầu (0 bytes)">🔄</button>
+                <button class="mini-btn" data-action="open-folder" title="Mở thư mục">📂</button>
+                <button class="mini-btn" data-action="delete" title="Xóa khỏi Duytai hoặc cho vào Thùng rác">🗑️</button>
               </div>
             </td>
         `;
       });
     }
+
+    (function bindGridDelegation() {
+      const tbody = document.getElementById('jobsTableBody');
+      if (!tbody) return;
+      tbody.addEventListener('change', (e) => {
+        const chk = e.target.closest('input.row-select-chk');
+        if (!chk) return;
+        const tr = chk.closest('tr[data-job-id]');
+        if (tr) toggleRowCheckbox(tr.dataset.jobId, chk.checked);
+      });
+      tbody.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-action]');
+        const tr = e.target.closest('tr[data-job-id]');
+        if (!tr) return;
+        const id = tr.dataset.jobId;
+        if (btn) {
+          e.stopPropagation();
+          const act = btn.dataset.action;
+          if (act === 'progress') openProgressDialog(id);
+          else if (act === 'restart') restartSingleJob(id);
+          else if (act === 'delete') openDeleteChoiceModal([id]);
+          else jobAction(id, act);
+          return;
+        }
+        if (e.target.closest('[data-no-row-select="1"]')) return;
+        selectRow(id, e);
+      });
+      tbody.addEventListener('dblclick', (e) => {
+        if (e.target.closest('[data-no-row-select="1"]')) return;
+        const tr = e.target.closest('tr[data-job-id]');
+        if (tr) onRowDoubleClick(tr.dataset.jobId);
+      });
+    })();
 
     function drawSparkline() {
       const canvas = document.getElementById('speedCanvas');
@@ -2180,6 +2244,14 @@
         defaultSaveDir = data.defaultSaveDir;
         const modalDir = document.getElementById('modalSaveDirInput');
         if (modalDir && !modalDir.value) modalDir.value = defaultSaveDir;
+      }
+      if (typeof data.globalLimitBps === 'number') {
+        lastGlobalLimitBps = data.globalLimitBps;
+        const optModal = document.getElementById('optionsModalBackdrop');
+        const limitEl = document.getElementById('optGlobalLimitKB');
+        if (limitEl && (!optModal || !optModal.classList.contains('open'))) {
+          limitEl.value = Math.round(data.globalLimitBps / 1024);
+        }
       }
 
       const prevStatusById = new Map(currentJobs.map(j => [j.id, j.status]));
@@ -2244,7 +2316,11 @@
       renderCategoryTree();
       renderGrid();
       if (activeDialogJobId) {
-        updateProgressDialogContent();
+        if (!currentJobs.some(j => j.id === activeDialogJobId)) {
+          closeProgressDialog();
+        } else {
+          updateProgressDialogContent();
+        }
       }
     }
 
@@ -2289,7 +2365,7 @@
       };
 
       const pct = Number(job.progress || 0).toFixed(2);
-      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.5`;
+      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.7.0`;
       document.getElementById('dlgUrl').textContent = job.finalUrl || job.url;
       document.getElementById('dlgFileName').textContent = `${job.fileName} (${job.saveDir || defaultSaveDir})`;
       document.getElementById('dlgStatus').textContent = statusMap[job.status] || job.status;
@@ -2344,7 +2420,10 @@
       }).join('');
 
       const prBtn = document.getElementById('dlgPauseResumeBtn');
-      if (job.status === 'downloading' || job.status === 'probing') {
+      const isPausable = job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing';
+      if (job.status === 'completed') {
+        prBtn.textContent = '📂 Mở thư mục';
+      } else if (isPausable) {
         prBtn.textContent = '⏸ Tạm dừng';
       } else {
         prBtn.textContent = '▶ Tiếp tục tải';
@@ -2354,7 +2433,9 @@
     async function dialogTogglePauseResume() {
       const job = currentJobs.find(j => j.id === activeDialogJobId);
       if (!job) return;
-      if (job.status === 'downloading' || job.status === 'probing') {
+      if (job.status === 'completed') {
+        await jobAction(job.id, 'open-folder');
+      } else if (job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing') {
         await jobAction(job.id, 'pause');
       } else {
         await jobAction(job.id, 'resume');
@@ -2396,18 +2477,61 @@
       await promptRefreshUrl(activeDialogJobId);
     }
 
+    let tokenRefreshInFlight = null;
+
     function getApiToken() {
       const m = document.querySelector('meta[name="duytai-token"]');
       return m ? (m.getAttribute('content') || '').trim() : '';
     }
 
-    function apiFetch(url, options = {}) {
+    function setApiToken(nextToken) {
+      if (!nextToken) return;
+      let m = document.querySelector('meta[name="duytai-token"]');
+      if (!m) {
+        m = document.createElement('meta');
+        m.setAttribute('name', 'duytai-token');
+        document.head.appendChild(m);
+      }
+      m.setAttribute('content', nextToken);
+    }
+
+    async function refreshApiTokenFromRoot() {
+      if (tokenRefreshInFlight) return tokenRefreshInFlight;
+      tokenRefreshInFlight = (async () => {
+        try {
+          const res = await fetch('/', { cache: 'no-store' });
+          if (!res.ok) return '';
+          const html = await res.text();
+          const m = html.match(/<meta\s+name="duytai-token"\s+content="([^"]+)"/i);
+          if (m && m[1]) {
+            const tok = m[1].trim();
+            setApiToken(tok);
+            return tok;
+          }
+        } catch {}
+        return '';
+      })().finally(() => {
+        tokenRefreshInFlight = null;
+      });
+      return tokenRefreshInFlight;
+    }
+
+    async function apiFetch(url, options = {}, _retried = false) {
       const headers = new Headers(options.headers || {});
       const token = getApiToken();
       if (token && !headers.has('X-Duytai-Token')) {
         headers.set('X-Duytai-Token', token);
       }
-      return fetch(url, { ...options, headers });
+      const res = await fetch(url, { ...options, headers });
+      if (res.status === 401 && !_retried) {
+        const fresh = await refreshApiTokenFromRoot();
+        if (fresh && fresh !== token) {
+          const retryHeaders = new Headers(options.headers || {});
+          retryHeaders.set('X-Duytai-Token', fresh);
+          return apiFetch(url, { ...options, headers: retryHeaders }, true);
+        }
+      }
+      return res;
     }
 
     async function applyPerJobSpeedLimit() {
@@ -2447,6 +2571,7 @@
         if (q) {
           if (q.available === false && p.key !== 'best') {
             text += ' (Không có)';
+            opt.disabled = true;
           } else if (q.bytes > 0) {
             text += ' • ' + formatBytes(q.bytes);
           }
@@ -2454,11 +2579,12 @@
         opt.textContent = text;
         selectEl.appendChild(opt);
       }
-      selectEl.value = Array.from(selectEl.options).some(o => o.value === prev) ? prev : 'best';
+      const prevOpt = Array.from(selectEl.options).find(o => o.value === prev && !o.disabled);
+      selectEl.value = prevOpt ? prev : 'best';
     }
 
     function isVideoPlatformUrl(url) {
-      return /(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)/i.test(String(url || ''));
+      return /(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/|tiktok\.com\/|facebook\.com\/(?:watch|reel|.*\/videos\/)|fb\.watch\/|vimeo\.com\/|bilibili\.com\/|\.m3u8(?:$|[?#]))/i.test(String(url || ''));
     }
 
     populateQualitySelect(document.getElementById('quickQualitySelect'), null, false);
@@ -2475,12 +2601,12 @@
       const qualityEl = document.getElementById('quickQualitySelect');
       const videoQuality = qualityEl ? qualityEl.value : 'best';
       input.value = '';
-      await createJob({ url, saveDir: defaultSaveDir, maxConnections, videoQuality });
+      await createJob({ url, maxConnections, videoQuality });
     }
 
     async function quickDownload(url, fileName, maxConnections = 64) {
       document.getElementById('testMenuWrap').classList.remove('open');
-      await createJob({ url, fileName, saveDir: defaultSaveDir, maxConnections });
+      await createJob({ url, fileName, maxConnections });
     }
 
     async function runStressBenchmark(sizeMB = 512, maxConnections = 64) {
@@ -2594,8 +2720,7 @@
     }
 
     async function pauseAllJobs() {
-      const running = currentJobs.filter(j => j.status === 'downloading' || j.status === 'probing');
-      await Promise.all(running.map(j => jobAction(j.id, 'pause')));
+      await apiFetch('/api/pause-all', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     }
 
     async function startAllQueue() {
@@ -2606,8 +2731,7 @@
     }
 
     async function cleanCompletedJobs() {
-      const done = currentJobs.filter(j => j.status === 'completed');
-      await Promise.all(done.map(j => deleteJob(j.id, false)));
+      await apiFetch('/api/clear-completed', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     }
 
     async function promptRefreshUrl(id) {
@@ -2623,8 +2747,40 @@
     }
 
     // Modals management
+    function enqueueOrOpenIntercept(item) {
+      if (!item || !item.url || !autoCaptureEnabled) return;
+      if (document.querySelector('.modal-backdrop.open')) {
+        if (!queuedIntercepts.some(q => q.url === item.url)) queuedIntercepts.push(item);
+        return;
+      }
+      openAddUrlModal(item.url, item.fileName || '', {
+        headers: item.headers || null,
+        headersOrigin: item.headersOrigin || '',
+        videoQuality: item.videoQuality || '',
+        saveDir: item.saveDir || ''
+      });
+    }
+
+    window.drainPendingIntercepts = async function drainPendingIntercepts() {
+      if (!autoCaptureEnabled) return;
+      try {
+        const res = await apiFetch('/api/intercept-queue');
+        if (!res.ok) return;
+        const data = await res.json();
+        const items = Array.isArray(data.items) ? data.items : [];
+        for (const it of items) enqueueOrOpenIntercept(it);
+      } catch {}
+    };
+
     function closeModal(id) {
       document.getElementById(id).classList.remove('open');
+      if (id === 'addUrlModalBackdrop') {
+        pendingInterceptMeta = null;
+        if (queuedIntercepts.length > 0 && !document.querySelector('.modal-backdrop.open')) {
+          const next = queuedIntercepts.shift();
+          setTimeout(() => enqueueOrOpenIntercept(next), 50);
+        }
+      }
     }
 
     let modalProbeTimer = null;
@@ -2696,15 +2852,26 @@
       }
     }
 
-    async function openAddUrlModal(prefillUrl = '', prefillFile = '') {
+    async function openAddUrlModal(prefillUrl = '', prefillFile = '', interceptMeta = null) {
+      pendingInterceptMeta = interceptMeta && typeof interceptMeta === 'object' ? { ...interceptMeta } : null;
       modalFileEdited = Boolean(prefillFile);
       const hintEl = document.getElementById('modalProbeHint');
       if (hintEl) hintEl.textContent = '';
-      populateQualitySelect(document.getElementById('modalVideoQualitySelect'), null, false);
+      const qEl = document.getElementById('modalVideoQualitySelect');
+      populateQualitySelect(qEl, null, false);
+      if (pendingInterceptMeta && pendingInterceptMeta.videoQuality && qEl) {
+        if (Array.from(qEl.options).some(o => o.value === pendingInterceptMeta.videoQuality)) {
+          qEl.value = pendingInterceptMeta.videoQuality;
+        }
+      }
       const urlField = document.getElementById('modalUrlInput');
       const fileField = document.getElementById('modalFileNameInput');
+      const dirField = document.getElementById('modalSaveDirInput');
       if (prefillUrl) urlField.value = prefillUrl;
       if (prefillFile) fileField.value = prefillFile;
+      if (dirField) {
+        dirField.value = (pendingInterceptMeta && pendingInterceptMeta.saveDir) ? pendingInterceptMeta.saveDir : defaultSaveDir;
+      }
       document.getElementById('addUrlModalBackdrop').classList.add('open');
       if (!urlField.value && autoCaptureEnabled && navigator.clipboard && navigator.clipboard.readText) {
         try {
@@ -2730,18 +2897,23 @@
       const maxConnections = parseInt(document.getElementById('modalConnSelect').value, 10) || 64;
       const qualityEl = document.getElementById('modalVideoQualitySelect');
       const videoQuality = qualityEl ? qualityEl.value : 'best';
-      const saveDir = document.getElementById('modalSaveDirInput').value.trim() || defaultSaveDir;
+      const rawSaveDir = document.getElementById('modalSaveDirInput').value.trim();
+      const saveDir = (rawSaveDir && rawSaveDir !== defaultSaveDir) ? rawSaveDir : undefined;
       const cookieRaw = document.getElementById('modalCookieInput').value.trim();
       const expectedHash = document.getElementById('modalHashInput').value.trim();
-      const headers = {};
+      const headers = (pendingInterceptMeta && pendingInterceptMeta.headers && typeof pendingInterceptMeta.headers === 'object')
+        ? { ...pendingInterceptMeta.headers }
+        : {};
+      const headersOrigin = pendingInterceptMeta && pendingInterceptMeta.headersOrigin ? pendingInterceptMeta.headersOrigin : undefined;
       if (cookieRaw) {
-        if (cookieRaw.includes(':')) {
+        if (/^[A-Za-z0-9-]+:\s/.test(cookieRaw)) {
           const idx = cookieRaw.indexOf(':');
           headers[cookieRaw.slice(0, idx).trim()] = cookieRaw.slice(idx + 1).trim();
         } else {
           headers['Cookie'] = cookieRaw;
         }
       }
+      pendingInterceptMeta = null;
       modalProbeSeq++;
       document.getElementById('modalUrlInput').value = '';
       document.getElementById('modalFileNameInput').value = '';
@@ -2750,7 +2922,10 @@
       const hintEl = document.getElementById('modalProbeHint');
       if (hintEl) hintEl.textContent = '';
       closeModal('addUrlModalBackdrop');
-      await createJob({ url, fileName, saveDir, maxConnections, videoQuality, headers, expectedHash });
+      const jobPayload = { url, fileName, maxConnections, videoQuality, headers, expectedHash };
+      if (saveDir) jobPayload.saveDir = saveDir;
+      if (headersOrigin) jobPayload.headersOrigin = headersOrigin;
+      await createJob(jobPayload);
     }
 
     function openBatchModal() {
@@ -2764,13 +2939,15 @@
       await apiFetch('/api/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, maxConnections, saveDir: defaultSaveDir })
+        body: JSON.stringify({ text, maxConnections })
       });
       document.getElementById('batchUrlsInput').value = '';
       closeModal('batchModalBackdrop');
     }
 
     function openOptionsModal() {
+      const limitEl = document.getElementById('optGlobalLimitKB');
+      if (limitEl) limitEl.value = Math.round((lastGlobalLimitBps || 0) / 1024);
       document.getElementById('optionsModalBackdrop').classList.add('open');
     }
 
@@ -2818,21 +2995,32 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Quét thất bại');
         const links = data.items || data.links || [];
-        st.textContent = `✅ Tìm thấy ${links.length} liên kết khả tải.`;
-        box.innerHTML = links.slice(0, 150).map(item => `
+        const shown = links.slice(0, 150);
+        st.textContent = links.length > shown.length
+          ? `✅ Tìm thấy ${links.length} liên kết khả tải (đang hiển thị ${shown.length} mục đầu).`
+          : `✅ Tìm thấy ${links.length} liên kết khả tải.`;
+        box.innerHTML = shown.map(item => `
           <label style="display:flex;align-items:center;gap:6px;padding:3px 2px;font-size:11.5px;border-bottom:1px solid var(--border-soft);">
             <input type="checkbox" class="grabber-chk" value="${escapeHtml(item.url)}" checked style="width:auto;" />
             <span class="cat-tag">${escapeHtml(item.category || '')}</span>
             <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.fileName || item.url)}</span>
           </label>
         `).join('') || '<div style="padding:10px;color:var(--text-muted);">Không tìm thấy liên kết phù hợp.</div>';
+        const toggleBtn = document.getElementById('grabberToggleAllBtn');
+        if (toggleBtn) toggleBtn.textContent = '☐ Bỏ chọn tất cả';
       } catch (err) {
         st.textContent = '❌ ' + (err.message || 'Lỗi Site Grabber');
       }
     }
 
-    function toggleGrabberSelectAll(checked) {
-      document.querySelectorAll('#grabberResults .grabber-chk').forEach(el => { el.checked = checked; });
+    function toggleGrabberSelectAll(forceState) {
+      const chks = Array.from(document.querySelectorAll('#grabberResults .grabber-chk'));
+      if (chks.length === 0) return;
+      const allChecked = chks.every(el => el.checked);
+      const next = typeof forceState === 'boolean' ? forceState : !allChecked;
+      chks.forEach(el => { el.checked = next; });
+      const toggleBtn = document.getElementById('grabberToggleAllBtn');
+      if (toggleBtn) toggleBtn.textContent = next ? '☐ Bỏ chọn tất cả' : '✔ Chọn tất cả';
     }
 
     async function queueGrabbedLinks() {
@@ -2843,7 +3031,7 @@
         const res = await apiFetch('/api/batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: urls.join('\n'), maxConnections: 64, saveDir: defaultSaveDir })
+          body: JSON.stringify({ text: urls.join('\n'), maxConnections: 64 })
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.error) {
@@ -2889,13 +3077,16 @@
       }
     }
 
-    // Keyboard shortcuts (Ctrl+N, Ctrl+A, Delete, Escape)
+    // Keyboard shortcuts (Ctrl+N, Ctrl+B, Ctrl+A, Delete, Escape)
     window.addEventListener('keydown', (e) => {
       const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
       const isEditing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
       if (e.ctrlKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         openAddUrlModal();
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        openBatchModal();
       } else if (!isEditing && e.ctrlKey && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         toggleSelectAllRows(true);
@@ -2943,9 +3134,7 @@
               });
             }
           } else if (data.type === 'intercept' && data.item && data.item.url && autoCaptureEnabled) {
-            if (!document.querySelector('.modal-backdrop.open')) {
-              openAddUrlModal(data.item.url, data.item.fileName || '');
-            }
+            enqueueOrOpenIntercept(data.item);
           }
         } catch {}
       };
@@ -2953,8 +3142,12 @@
         es.close();
         const sb = document.getElementById('sbTrayInfo');
         if (sb) sb.textContent = `🔴 Mất kết nối Engine — thử lại sau ${(sseRetryMs / 1000).toFixed(1)}s...`;
-        setTimeout(connectSSE, sseRetryMs);
+        const delay = sseRetryMs;
         sseRetryMs = Math.min(15000, Math.round(sseRetryMs * 1.6));
+        setTimeout(async () => {
+          await refreshApiTokenFromRoot();
+          connectSSE();
+        }, delay);
       };
     }
 

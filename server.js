@@ -1,4 +1,4 @@
-// [VERIFIED-GOLDEN: part5-duytai-local-rpc-server | 2026-11-26 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: part5-duytai-local-rpc-server | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
 process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '32';
 const http = require('http');
 const fs = require('fs');
@@ -7,6 +7,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
+const { version: APP_VERSION } = require('./package.json');
 const { DownloadJob, isGenericFileName, extractGoogleDriveFileId, parseGoogleDriveFolder, CloudResolver } = require('./engine');
 const idmFeatures = require('./idm-features');
 
@@ -24,6 +25,7 @@ const DATA_DIR = process.env.DUYTAI_DATA_DIR || (
 );
 const HISTORY_FILE = process.env.HYPER_IDM_HISTORY_FILE || path.join(DATA_DIR, 'jobs-history.json');
 const LEGACY_HISTORY_FILE = path.join(__dirname, 'jobs-history.json');
+const SCHEDULER_FILE = path.join(DATA_DIR, 'scheduler-config.json');
 const TOKEN_FILE = process.env.DUYTAI_TOKEN_FILE || path.join(DATA_DIR, 'auth.token');
 const ERROR_LOG_FILE = path.join(DATA_DIR, 'server-error.log');
 const AUTH_TOKEN = (process.env.DUYTAI_API_TOKEN && process.env.DUYTAI_API_TOKEN.trim()) || crypto.randomBytes(32).toString('hex');
@@ -34,6 +36,8 @@ const sseClients = new Set();
 const interceptQueue = [];
 const recentInterceptedUrls = new Map();
 const speedLimiter = new idmFeatures.SpeedLimiter(() => jobs.values());
+let lastExtensionActivityAt = 0;
+let stateRevision = 1;
 
 const BENCHMARK_CHUNK = Buffer.alloc(1024 * 1024, 0x48);
 
@@ -71,11 +75,8 @@ async function resolveFreshUrlForJob(targetJob) {
   if (!targetJob) return null;
   try {
     if (targetJob.resolverType === 'youtube' || (targetJob._isYouTubeOrMediaUrl && targetJob._isYouTubeOrMediaUrl(targetJob.url))) {
-      const ytInfo = await DownloadJob.probeYoutubeInfo(targetJob.url, 12000).catch(() => null);
-      if (ytInfo && Array.isArray(ytInfo.formats) && ytInfo.formats.length > 0) {
-        const best = ytInfo.formats.find(f => f.url && f.protocol?.startsWith('http')) || ytInfo.formats[0];
-        if (best && best.url) return best.url;
-      }
+      const freshYtUrl = await DownloadJob.resolveYoutubeDirectUrl(targetJob.url, targetJob.videoQuality || 'best', 12000).catch(() => null);
+      if (freshYtUrl) return freshYtUrl;
     }
     if (targetJob.resolverType === 'ipsw' || (targetJob._isIpswMeUrl && targetJob._isIpswMeUrl(targetJob.url))) {
       const freshIpsw = await targetJob._resolveIpswMeUrl(targetJob.url).catch(() => null);
@@ -270,14 +271,74 @@ const schedulerConfig = {
   lastRetryTick: 0
 };
 
+function loadSchedulerConfig() {
+  try {
+    if (fs.existsSync(SCHEDULER_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(SCHEDULER_FILE, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        if (raw.enabled !== undefined) schedulerConfig.enabled = Boolean(raw.enabled);
+        if (raw.maxConcurrent !== undefined) {
+          schedulerConfig.maxConcurrent = Math.max(1, Math.min(16, parseInt(raw.maxConcurrent, 10) || 4));
+          batchQueue.setMaxConcurrent(schedulerConfig.maxConcurrent);
+        }
+        if (raw.autoRetryIntervalSec !== undefined) {
+          schedulerConfig.autoRetryIntervalSec = Math.max(10, parseInt(raw.autoRetryIntervalSec, 10) || 30);
+        }
+        if (typeof raw.startAtTime === 'string') schedulerConfig.startAtTime = raw.startAtTime.trim();
+        if (typeof raw.stopAtTime === 'string') schedulerConfig.stopAtTime = raw.stopAtTime.trim();
+        if (typeof raw.onCompleteAction === 'string') schedulerConfig.onCompleteAction = raw.onCompleteAction.trim();
+        if (raw.autoAntivirusScan !== undefined) schedulerConfig.autoAntivirusScan = Boolean(raw.autoAntivirusScan);
+      }
+    }
+  } catch {}
+}
+
+async function saveSchedulerConfig() {
+  try {
+    await fsp.mkdir(DATA_DIR, { recursive: true });
+    const tmp = `${SCHEDULER_FILE}.tmp`;
+    await fsp.writeFile(tmp, JSON.stringify(schedulerConfig, null, 2), 'utf8');
+    await fsp.rename(tmp, SCHEDULER_FILE);
+  } catch {}
+}
+
+function runOnCompleteAction(lastCompletedJob) {
+  const act = String(schedulerConfig.onCompleteAction || 'none').toLowerCase();
+  if (!act || act === 'none') return;
+  const anyActive = Array.from(jobs.values()).some(j => ['downloading', 'probing', 'resolving', 'muxing', 'queued'].includes(j.status));
+  if (anyActive) return;
+  try {
+    if (act === 'open-folder' && lastCompletedJob) {
+      const target = lastCompletedJob.filePath && fs.existsSync(lastCompletedJob.filePath)
+        ? lastCompletedJob.filePath
+        : lastCompletedJob.saveDir;
+      if (target) {
+        if (process.platform === 'win32') {
+          spawn('explorer.exe', [target === lastCompletedJob.filePath ? `/select,${target}` : target], { detached: true, stdio: 'ignore' }).unref();
+        } else if (process.platform === 'darwin') {
+          spawn('open', [target === lastCompletedJob.filePath ? '-R' : '', target].filter(Boolean), { detached: true, stdio: 'ignore' }).unref();
+        }
+      }
+    } else if (act === 'sleep' && process.platform === 'win32') {
+      spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } else if (act === 'shutdown' && process.platform === 'win32') {
+      spawn('shutdown.exe', ['/s', '/t', '60'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    }
+  } catch {}
+}
+
 async function loadHistory() {
   try {
     await fsp.mkdir(DEFAULT_SAVE_DIR, { recursive: true });
     await fsp.mkdir(DATA_DIR, { recursive: true });
     loadDeletedItemsRegistry();
+    loadSchedulerConfig();
+    const legacyMacHistory = path.join(DATA_DIR, 'history.json');
     const historySource = fs.existsSync(HISTORY_FILE)
       ? HISTORY_FILE
-      : (fs.existsSync(LEGACY_HISTORY_FILE) ? LEGACY_HISTORY_FILE : '');
+      : (fs.existsSync(legacyMacHistory)
+        ? legacyMacHistory
+        : (fs.existsSync(LEGACY_HISTORY_FILE) ? LEGACY_HISTORY_FILE : ''));
     if (historySource) {
       const raw = await fsp.readFile(historySource, 'utf8');
       const list = JSON.parse(raw);
@@ -328,9 +389,12 @@ async function loadHistory() {
             verify: true
           });
           if (item.idm) {
-            job.idmCategory = item.idm.category || null;
+            const rawCat = item.idm.category;
+            job.idmCategory = typeof rawCat === 'string' ? rawCat : (rawCat && rawCat.category ? String(rawCat.category) : null);
             job.idmChecksum = item.idm.checksum || { status: 'none' };
           }
+          if (item.endTime) job.endTime = Number(item.endTime) || 0;
+          if (item.lastTryTime) job.lastTryTime = String(item.lastTryTime);
           jobs.set(job.id, job);
         }
       }
@@ -416,8 +480,8 @@ async function syncIdmRegistryItems() {
             autoCategory: false,
             verify: false
           });
-          job.idmCategory = { category: cat, folder: cat };
-          job.idmChecksum = { status: item.idmStatus === 3 ? 'verified' : 'none', algorithm: 'SHA-256', actual: item.idmStatus === 3 ? 'Hoàn thành (64 Luồng)' : 'Sẵn sàng tải tiếp 64 luồng' };
+          job.idmCategory = cat;
+          job.idmChecksum = { status: item.idmStatus === 3 ? 'verified' : 'none', algo: 'SHA-256', actual: item.idmStatus === 3 ? 'Hoàn thành (64 Luồng)' : 'Sẵn sàng tải tiếp 64 luồng' };
           jobs.set(job.id, job);
         }
       } catch {}
@@ -492,8 +556,8 @@ async function syncExistingDownloads() {
         verify: false
       });
       const cat = idmFeatures.categorize({ fileName: f.name, url: f.name });
-      job.idmCategory = { category: cat, folder: cat };
-      job.idmChecksum = { status: 'verified', algorithm: 'NTFS-InPlace', actual: 'Sẵn sàng trên ổ đĩa' };
+      job.idmCategory = cat;
+      job.idmChecksum = { status: 'verified', algo: 'NTFS-InPlace', actual: 'Sẵn sàng trên ổ đĩa' };
       jobs.set(job.id, job);
     }
   } catch {}
@@ -506,11 +570,35 @@ function serializeJobsForHistory() {
     if ((dto.status === 'completed' || dto.segmentsSummarized || hasDiskJournal) && Array.isArray(dto.segments) && dto.segments.length > 0) {
       dto.segments = [];
     }
+    if (dto.status === 'completed' && Array.isArray(dto.speedHistory) && dto.speedHistory.length > 0) {
+      dto.speedHistory = [];
+    }
     return dto;
   });
 }
 
 let saveDebounce = null;
+let historyWriteChain = Promise.resolve();
+let isShuttingDown = false;
+function writeHistoryAtomicAsync() {
+  if (isShuttingDown) return historyWriteChain;
+  historyWriteChain = historyWriteChain.then(async () => {
+    if (isShuttingDown) return;
+    try {
+      await fsp.mkdir(path.dirname(HISTORY_FILE), { recursive: true });
+      const payload = JSON.stringify(serializeJobsForHistory());
+      const tmp = `${HISTORY_FILE}.async.tmp`;
+      await fsp.writeFile(tmp, payload, 'utf8');
+      if (isShuttingDown) {
+        await fsp.unlink(tmp).catch(() => {});
+        return;
+      }
+      await fsp.rename(tmp, HISTORY_FILE);
+    } catch {}
+  });
+  return historyWriteChain;
+}
+
 function scheduleSaveHistory(immediate = false) {
   if (saveDebounce) {
     if (!immediate) return;
@@ -519,18 +607,28 @@ function scheduleSaveHistory(immediate = false) {
   }
   const hasActive = Array.from(jobs.values()).some(j => j.status === 'downloading' || j.status === 'muxing');
   const delayMs = immediate ? 250 : (hasActive ? 3000 : 800);
-  saveDebounce = setTimeout(async () => {
+  saveDebounce = setTimeout(() => {
     saveDebounce = null;
-    try {
-      await fsp.writeFile(HISTORY_FILE, JSON.stringify(serializeJobsForHistory()), 'utf8');
-    } catch {}
+    writeHistoryAtomicAsync();
   }, delayMs);
 }
 
 let broadcastTimer = null;
 let lastBroadcastAt = 0;
 
+function serializeJobsForSnapshot() {
+  return Array.from(jobs.values()).map((j) => {
+    const dto = j.toJSON();
+    if (dto.status === 'completed') {
+      dto.speedHistory = [];
+      dto.segments = [];
+    }
+    return dto;
+  });
+}
+
 function broadcastState(immediate = false) {
+  stateRevision++;
   if (sseClients.size === 0) return;
   const now = Date.now();
   if (!immediate && (now - lastBroadcastAt < 150)) {
@@ -549,10 +647,12 @@ function broadcastState(immediate = false) {
   lastBroadcastAt = now;
   const payload = JSON.stringify({
     type: 'snapshot',
+    revision: stateRevision,
     timestamp: now,
     defaultSaveDir: DEFAULT_SAVE_DIR,
     globalLimitBps: speedLimiter.globalBps,
-    jobs: Array.from(jobs.values()).map(j => j.toJSON())
+    extensionConnected: (now - lastExtensionActivityAt) < 10 * 60 * 1000,
+    jobs: serializeJobsForSnapshot()
   });
   for (const res of sseClients) {
     try {
@@ -572,6 +672,26 @@ function attachJobEvents(job) {
   job.on('completed', () => {
     broadcastState(true);
     scheduleSaveHistory(true);
+    if (schedulerConfig.autoAntivirusScan && job.filePath && fs.existsSync(job.filePath)) {
+      const ext = path.extname(job.filePath).toLowerCase();
+      const shouldScan = ['.exe', '.msi', '.bat', '.cmd', '.ps1', '.vbs', '.js', '.scr', '.zip', '.rar', '.7z', '.apk', '.iso'].includes(ext);
+      if (shouldScan) {
+        idmFeatures.scanAndVerifyFile(job.filePath).then((report) => {
+          const avOk = report.antivirus.scanned ? Boolean(report.antivirus.clean) : true;
+          job.idmChecksum = {
+            ...(job.idmChecksum || {}),
+            status: report.antivirus.scanned ? (avOk ? 'ok' : 'mismatch') : (job.idmChecksum?.status || 'computed'),
+            algo: report.antivirus.scanned ? 'SHA-256 + Defender' : 'SHA-256',
+            actual: report.hashes.sha256
+          };
+          broadcastState(false);
+          scheduleSaveHistory(false);
+        }).catch(() => {});
+      }
+    }
+    if (schedulerConfig.enabled && schedulerConfig.onCompleteAction && schedulerConfig.onCompleteAction !== 'none') {
+      runOnCompleteAction(job);
+    }
   });
 }
 
@@ -650,7 +770,7 @@ function getCorsHeaders(req) {
     'Access-Control-Allow-Origin': allowed,
     'Vary': 'Origin',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Duytai-Source, X-Duytai-Token, Authorization'
+    'Access-Control-Allow-Headers': 'Content-Type, X-Duytai-Source, X-Duytai-Token, X-Duytai-Extension, Authorization'
   };
 }
 
@@ -659,6 +779,9 @@ function sendJson(res, status, data, req) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
     ...cors
   });
   res.end(JSON.stringify(data));
@@ -685,14 +808,21 @@ const server = http.createServer(async (req, res) => {
   const pathname = parsedUrl.pathname;
 
   if (pathname === '/api/auth/handshake' && req.method === 'POST') {
-    if (origin && origin.toLowerCase() === TRUSTED_CHROME_EXT_ORIGIN) {
-      return sendJson(res, 200, { ok: true, token: AUTH_TOKEN }, req);
+    const isTrustedExt = Boolean(origin && origin.toLowerCase() === TRUSTED_CHROME_EXT_ORIGIN);
+    if (isTrustedExt) {
+      lastExtensionActivityAt = Date.now();
+      return sendJson(res, 200, { ok: true, token: AUTH_TOKEN, version: APP_VERSION }, req);
     }
     return sendJson(res, 403, { error: 'Handshake forbidden' }, req);
   }
 
   if (pathname.startsWith('/api/') && !hasValidAuth(req, parsedUrl)) {
     return sendJson(res, 401, { error: 'Unauthorized: missing or invalid Duytai API token' }, req);
+  }
+
+  if (req.headers['x-duytai-extension'] === '1' ||
+      (origin && origin.toLowerCase() === TRUSTED_CHROME_EXT_ORIGIN)) {
+    lastExtensionActivityAt = Date.now();
   }
 
   // Built-in HTTP 206 Range Server for Multi-Gigabit Engine Stress Benchmarking (supports MB & GB up to 64GB)
@@ -773,20 +903,55 @@ const server = http.createServer(async (req, res) => {
     sseClients.add(res);
     res.write(`data: ${JSON.stringify({
       type: 'snapshot',
+      revision: stateRevision,
       timestamp: Date.now(),
       defaultSaveDir: DEFAULT_SAVE_DIR,
       globalLimitBps: speedLimiter.globalBps,
-      jobs: Array.from(jobs.values()).map(j => j.toJSON())
+      extensionConnected: (Date.now() - lastExtensionActivityAt) < 10 * 60 * 1000,
+      jobs: serializeJobsForSnapshot()
     })}\n\n`);
     req.on('close', () => sseClients.delete(res));
     return;
   }
 
+  if (pathname === '/api/health' && req.method === 'GET') {
+    let activeCount = 0;
+    let totalSpeedBps = 0;
+    for (const j of jobs.values()) {
+      if (['downloading', 'probing', 'resolving', 'muxing'].includes(j.status)) {
+        activeCount++;
+        totalSpeedBps += (j.currentSpeedBps || 0);
+      }
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      version: APP_VERSION,
+      revision: stateRevision,
+      totalJobs: jobs.size,
+      activeJobs: activeCount,
+      totalSpeedBps,
+      interceptCount: interceptQueue.length,
+      globalLimitBps: speedLimiter.globalBps,
+      extensionConnected: (Date.now() - lastExtensionActivityAt) < 10 * 60 * 1000
+    }, req);
+  }
+
+  const singleJobMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
+  if (singleJobMatch && req.method === 'GET') {
+    const id = decodeURIComponent(singleJobMatch[1]);
+    const job = jobs.get(id);
+    if (!job) return sendJson(res, 404, { error: 'Không tìm thấy tác vụ tải' }, req);
+    return sendJson(res, 200, { ok: true, job: job.toJSON() }, req);
+  }
+
   if (pathname === '/api/jobs' && req.method === 'GET') {
     return sendJson(res, 200, {
+      version: APP_VERSION,
+      revision: stateRevision,
       defaultSaveDir: DEFAULT_SAVE_DIR,
       globalLimitBps: speedLimiter.globalBps,
-      jobs: Array.from(jobs.values()).map(j => j.toJSON())
+      extensionConnected: (Date.now() - lastExtensionActivityAt) < 10 * 60 * 1000,
+      jobs: serializeJobsForSnapshot()
     }, req);
   }
 
@@ -843,22 +1008,23 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const rawUrl = String(body.url || '').trim();
       if (!/^https?:\/\//i.test(rawUrl)) return sendJson(res, 400, { error: 'URL không hợp lệ' }, req);
-      if (!new RegExp(`^http://(?:127\\.0\\.0\\.1|localhost):${PORT}/benchmark-payload/`, 'i').test(rawUrl)) {
+      const isBenchUrl = new RegExp(`^http://(?:127\\.0\\.0\\.1|localhost):${PORT}/benchmark-payload/`, 'i').test(rawUrl);
+      if (!isBenchUrl) {
         await idmFeatures.assertSafeRemoteUrl(rawUrl);
       }
-      const tmpJob = new DownloadJob({ url: rawUrl, saveDir: DEFAULT_SAVE_DIR, headers: body.headers || {} });
+      const tmpJob = new DownloadJob({
+        url: rawUrl,
+        saveDir: DEFAULT_SAVE_DIR,
+        headers: body.headers || {},
+        enforceSafeUrl: !isBenchUrl
+      });
       let targetUrl = rawUrl;
       let resolvedName = '';
       if (/^https?:\/\/(?:www\.)?ipsw\.me\/download\//i.test(rawUrl)) {
         const ipsw = await tmpJob._resolveIpswMeUrl(rawUrl);
         targetUrl = ipsw.url;
         resolvedName = ipsw.fileName || '';
-      } else if (await CloudResolver.resolve(rawUrl)) {
-        const cloud = await CloudResolver.resolve(rawUrl);
-        if (cloud && cloud.url) {
-          targetUrl = cloud.url;
-        }
-      } else if (/(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)/i.test(rawUrl)) {
+      } else if (/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|live\/)|youtu\.be\/)/i.test(rawUrl)) {
         const cat = 'Video';
         const ytMeta = await DownloadJob.probeYoutubeInfo(rawUrl, 7500).catch(() => null);
         return sendJson(res, 200, {
@@ -874,6 +1040,11 @@ const server = http.createServer(async (req, res) => {
           category: cat,
           isZip: false
         }, req);
+      } else {
+        const cloud = await CloudResolver.resolve(rawUrl);
+        if (cloud && cloud.url) {
+          targetUrl = cloud.url;
+        }
       }
       const meta = await tmpJob._probeUrl(targetUrl);
       let urlFileName = '';
@@ -975,6 +1146,7 @@ const server = http.createServer(async (req, res) => {
       if (body.stopAtTime !== undefined) schedulerConfig.stopAtTime = String(body.stopAtTime || '').trim();
       if (body.onCompleteAction !== undefined) schedulerConfig.onCompleteAction = String(body.onCompleteAction || 'none');
       if (body.autoAntivirusScan !== undefined) schedulerConfig.autoAntivirusScan = Boolean(body.autoAntivirusScan);
+      await saveSchedulerConfig();
       return sendJson(res, 200, { ok: true, scheduler: schedulerConfig }, req);
     } catch (e) {
       return sendJson(res, 400, { error: e.message }, req);
@@ -1177,6 +1349,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, job.toJSON(), req);
     }
     if (action === 'resume') {
+      if (['downloading', 'probing', 'resolving', 'muxing', 'completed'].includes(job.status)) {
+        return sendJson(res, 200, job.toJSON(), req);
+      }
       job.error = null;
       job._rateLimitUntil = 0;
       if (Array.isArray(job.segments)) {
@@ -1298,8 +1473,15 @@ const server = http.createServer(async (req, res) => {
         stream.on('end', () => {
           const sha256 = hashSha256.digest('hex');
           const md5 = hashMd5.digest('hex');
-          job.idm = job.idm || {};
-          job.idm.checksum = sha256;
+          job.idmChecksum = {
+            ...(job.idmChecksum || {}),
+            status: 'computed',
+            algo: 'SHA-256',
+            actual: sha256,
+            md5
+          };
+          broadcastState(false);
+          scheduleSaveHistory(false);
           return sendJson(res, 200, { ok: true, sha256, md5, size: fs.statSync(job.filePath).size }, req);
         });
         stream.on('error', err => sendJson(res, 500, { error: err.message }, req));
@@ -1356,7 +1538,10 @@ const server = http.createServer(async (req, res) => {
       }
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store'
+        'Cache-Control': 'no-store',
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer'
       });
       return res.end(html);
     }
@@ -1364,9 +1549,17 @@ const server = http.createServer(async (req, res) => {
       '.js': 'application/javascript; charset=utf-8',
       '.css': 'text/css; charset=utf-8',
       '.svg': 'image/svg+xml',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.ico': 'image/x-icon',
       '.json': 'application/json'
     };
-    res.writeHead(200, { 'Content-Type': mimeMap[ext] || 'application/octet-stream' });
+    res.writeHead(200, {
+      'Content-Type': mimeMap[ext] || 'application/octet-stream',
+      'X-Content-Type-Options': 'nosniff'
+    });
     fs.createReadStream(filePath).pipe(res);
   } else {
     res.writeHead(404);
@@ -1435,89 +1628,107 @@ function startBrowserSqliteDownloadWatcher() {
     } catch {}
   }
 
-  function pollOneBrowser(b) {
+  let sqlitePollBusy = false;
+  const forceSqliteWatcher = process.env.DUYTAI_FORCE_SQLITE_WATCHER === '1';
+
+  async function pollOneBrowserAsync(b) {
     if (!fs.existsSync(b.path)) return;
+    let st;
     try {
-      const st = fs.statSync(b.path);
+      st = await fsp.stat(b.path);
       const walSrc = `${b.path}-wal`;
       let walMod = 0;
-      if (fs.existsSync(walSrc)) {
-        try { walMod = fs.statSync(walSrc).mtimeMs; } catch {}
-      }
+      try { walMod = (await fsp.stat(walSrc)).mtimeMs; } catch {}
       const sig = `${st.mtimeMs}:${st.size}:${walMod}`;
       if (b.lastSig === sig && b.maxId >= 0) return;
       b.lastSig = sig;
     } catch {
       return;
     }
-    const tmpDb = path.join(os.tmpdir(), `hyperidm_${b.name.toLowerCase()}_hist.db`);
-    const walSrc = `${b.path}-wal`;
-    const shmSrc = `${b.path}-shm`;
-    const walTmp = `${tmpDb}-wal`;
-    const shmTmp = `${tmpDb}-shm`;
+
+    // Zero-SSD-TBW Policy: open browser History SQLite strictly read-only in-place (NEVER copy 62MB+ DBs to %TEMP% on every tab navigation!)
+    // Only fall back to a rate-limited async copy if DUYTAI_FORCE_SQLITE_WATCHER=1 AND file <= 16MB.
+    let db = null;
+    let tmpDb = '';
     try {
-      fs.copyFileSync(b.path, tmpDb);
-      if (fs.existsSync(walSrc)) try { fs.copyFileSync(walSrc, walTmp); } catch {}
-      if (fs.existsSync(shmSrc)) try { fs.copyFileSync(shmSrc, shmTmp); } catch {}
-      const db = new DatabaseSync(tmpDb, { readOnly: true });
       try {
-        if (b.maxId < 0) {
-          const row = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM downloads').get();
-          b.maxId = row ? Number(row.m) : 0;
-        } else {
-          const rows = db.prepare(
-            'SELECT d.id, d.target_path, d.state, CAST(d.start_time AS TEXT) AS start_time_str, d.tab_url, (SELECT c.url FROM downloads_url_chains c WHERE c.id = d.id ORDER BY c.chain_index DESC LIMIT 1) AS url FROM downloads d WHERE d.id > ? ORDER BY d.id ASC'
-          ).all(b.maxId);
-          const nowMs = Date.now();
-          for (const r of rows) {
-            b.maxId = Math.max(b.maxId, Number(r.id));
-            if (Number(r.state) !== 0) continue;
-            const stUs = Number(r.start_time_str || 0);
-            if (stUs > 0) {
-              const startedUnixMs = (stUs / 1000) - 11644473600000;
-              if (!Number.isFinite(startedUnixMs) || Math.abs(nowMs - startedUnixMs) > 12000) continue;
-            }
-            const dlUrl = String(r.url || '').trim();
-            if (!dlUrl || !/^https?:\/\//i.test(dlUrl)) continue;
-            if (/^https?:\/\/(127\.0\.0\.1|localhost)/i.test(dlUrl)) continue;
-            const recentTs = recentInterceptedUrls.get(dlUrl);
-            if (recentTs && (nowMs - recentTs) < 20000) continue;
-            if (interceptQueue.some(x => x.url === dlUrl && (nowMs - x.timestamp) < 15000)) continue;
-            recentInterceptedUrls.set(dlUrl, nowMs);
-            const fn = r.target_path ? sanitizeOptionalFileName(path.basename(String(r.target_path)).replace(/\.crdownload$|\.opdownload$|\.part$/i, '')) : '';
-            const cat = idmFeatures.categorize({ fileName: fn, url: dlUrl });
-            const item = {
-              id: `br-${b.name}-${r.id}-${Date.now()}`,
-              url: dlUrl,
-              fileName: fn,
-              referrer: String(r.tab_url || ''),
-              category: cat,
-              saveDir: path.join(DEFAULT_SAVE_DIR, cat),
-              source: `${b.name} Auto-Intercept`,
-              timestamp: Date.now()
-            };
-            interceptQueue.push(item);
-            if (interceptQueue.length > 100) interceptQueue.splice(0, interceptQueue.length - 100);
-            for (const client of sseClients) {
-              try {
-                client.write(`data: ${JSON.stringify({ type: 'intercept', item })}\n\n`);
-              } catch {}
-            }
+        db = new DatabaseSync(b.path, { readOnly: true });
+      } catch {
+        if (!forceSqliteWatcher || st.size > 16 * 1024 * 1024) return;
+        const now = Date.now();
+        if (b.lastCopyAt && (now - b.lastCopyAt) < 15000) return;
+        b.lastCopyAt = now;
+        tmpDb = path.join(os.tmpdir(), `hyperidm_${b.name.toLowerCase()}_hist.db`);
+        await fsp.copyFile(b.path, tmpDb);
+        db = new DatabaseSync(tmpDb, { readOnly: true });
+      }
+      if (b.maxId < 0) {
+        const row = db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM downloads').get();
+        b.maxId = row ? Number(row.m) : 0;
+      } else {
+        const rows = db.prepare(
+          'SELECT d.id, d.target_path, d.state, CAST(d.start_time AS TEXT) AS start_time_str, d.tab_url, (SELECT c.url FROM downloads_url_chains c WHERE c.id = d.id ORDER BY c.chain_index DESC LIMIT 1) AS url FROM downloads d WHERE d.id > ? ORDER BY d.id ASC'
+        ).all(b.maxId);
+        const nowMs = Date.now();
+        for (const r of rows) {
+          b.maxId = Math.max(b.maxId, Number(r.id));
+          if (Number(r.state) !== 0) continue;
+          const stUs = Number(r.start_time_str || 0);
+          if (stUs > 0) {
+            const startedUnixMs = (stUs / 1000) - 11644473600000;
+            if (!Number.isFinite(startedUnixMs) || Math.abs(nowMs - startedUnixMs) > 12000) continue;
+          }
+          const dlUrl = String(r.url || '').trim();
+          if (!dlUrl || !/^https?:\/\//i.test(dlUrl)) continue;
+          if (/^https?:\/\/(127\.0\.0\.1|localhost)/i.test(dlUrl)) continue;
+          const recentTs = recentInterceptedUrls.get(dlUrl);
+          if (recentTs && (nowMs - recentTs) < 20000) continue;
+          if (interceptQueue.some(x => x.url === dlUrl && (nowMs - x.timestamp) < 15000)) continue;
+          recentInterceptedUrls.set(dlUrl, nowMs);
+          const fn = r.target_path ? sanitizeOptionalFileName(path.basename(String(r.target_path)).replace(/\.crdownload$|\.opdownload$|\.part$/i, '')) : '';
+          const cat = idmFeatures.categorize({ fileName: fn, url: dlUrl });
+          const item = {
+            id: `br-${b.name}-${r.id}-${Date.now()}`,
+            url: dlUrl,
+            fileName: fn,
+            referrer: String(r.tab_url || ''),
+            category: cat,
+            saveDir: path.join(DEFAULT_SAVE_DIR, cat),
+            source: `${b.name} Auto-Intercept`,
+            timestamp: Date.now()
+          };
+          interceptQueue.push(item);
+          if (interceptQueue.length > 100) interceptQueue.splice(0, interceptQueue.length - 100);
+          for (const client of sseClients) {
+            try {
+              client.write(`data: ${JSON.stringify({ type: 'intercept', item })}\n\n`);
+            } catch {}
           }
         }
-      } finally {
-        db.close();
       }
-    } catch {}
-    for (const p of [tmpDb, walTmp, shmTmp]) {
-      try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+    } catch {
+    } finally {
+      if (db) { try { db.close(); } catch {} }
+      if (tmpDb) { await fsp.unlink(tmpDb).catch(() => {}); }
     }
   }
 
-  for (const b of dbTargets) pollOneBrowser(b);
-  setInterval(() => {
-    for (const b of dbTargets) pollOneBrowser(b);
-  }, 900);
+  const runPollCycle = async () => {
+    if (sqlitePollBusy) return;
+    // Skip fallback SQLite scanning completely while MV3 Extension is active (saves 100% CPU & SSD TBW)
+    if (!forceSqliteWatcher && (Date.now() - lastExtensionActivityAt) < 10 * 60 * 1000) return;
+    sqlitePollBusy = true;
+    try {
+      for (const b of dbTargets) {
+        await pollOneBrowserAsync(b);
+      }
+    } finally {
+      sqlitePollBusy = false;
+    }
+  };
+
+  runPollCycle().catch(() => {});
+  setInterval(() => { runPollCycle().catch(() => {}); }, 3000).unref();
 }
 
 function startIdmSchedulerDaemon() {
@@ -1570,6 +1781,12 @@ function startIdmSchedulerDaemon() {
 function appendErrorLog(tag, err) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
+    try {
+      const st = fs.statSync(ERROR_LOG_FILE);
+      if (st.size > 1024 * 1024) {
+        fs.renameSync(ERROR_LOG_FILE, `${ERROR_LOG_FILE}.1`);
+      }
+    } catch {}
     const msg = `[${new Date().toISOString()}] [${tag}] ${(err && (err.stack || err.message)) || String(err)}\n`;
     fs.appendFileSync(ERROR_LOG_FILE, msg);
   } catch {}
@@ -1585,18 +1802,24 @@ process.on('unhandledRejection', (reason) => {
   appendErrorLog('unhandledRejection', reason);
 });
 
-let isShuttingDown = false;
 async function gracefulShutdown() {
   if (isShuttingDown) return;
   isShuttingDown = true;
+  if (saveDebounce) {
+    clearTimeout(saveDebounce);
+    saveDebounce = null;
+  }
   try {
+    await historyWriteChain.catch(() => {});
     for (const job of jobs.values()) {
       if (['downloading', 'probing', 'resolving', 'muxing'].includes(job.status)) {
         await job.pause().catch(() => {});
       }
     }
     fs.mkdirSync(path.dirname(HISTORY_FILE), { recursive: true });
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(serializeJobsForHistory()), 'utf8');
+    const tmpHist = `${HISTORY_FILE}.shutdown.tmp`;
+    fs.writeFileSync(tmpHist, JSON.stringify(serializeJobsForHistory()), 'utf8');
+    fs.renameSync(tmpHist, HISTORY_FILE);
     if (fs.existsSync(TOKEN_FILE)) {
       const curTok = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
       if (curTok === AUTH_TOKEN) fs.unlinkSync(TOKEN_FILE);
@@ -1621,7 +1844,7 @@ loadHistory().then(() => {
       fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true });
       fs.writeFileSync(TOKEN_FILE, AUTH_TOKEN, { encoding: 'utf8', mode: 0o600 });
     } catch {}
-    console.log(`[Duytai v7.5 64-Bit Engine] Listening on http://127.0.0.1:${PORT}`);
+    console.log(`[Duytai v${APP_VERSION} 64-Bit Engine] Listening on http://127.0.0.1:${PORT}`);
   });
 });
 // [/VERIFIED-GOLDEN]

@@ -1,9 +1,9 @@
 #!/bin/bash
-# [VERIFIED-GOLDEN: part5-macos-installer | 2026-11-26 | DO NOT MODIFY UNLESS TARGETED]
+# [VERIFIED-GOLDEN: part5-macos-installer | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
 set -euo pipefail
 
 echo "=================================================="
-echo "  Duytai Downloader v7.6.1 - macOS Setup"
+echo "  Duytai Downloader v7.7.0 - macOS Setup"
 echo "=================================================="
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -18,6 +18,9 @@ mkdir -p "$CORE_DIR"
 if [ -d "$APP_SRC/Contents/Resources/core" ]; then
   cp -R "$APP_SRC/Contents/Resources/core/"* "$CORE_DIR/"
   cp "$APP_SRC/Contents/Resources/duytai-native-host.sh" "$HOST_SH"
+elif [ -d "$SCRIPT_DIR/core" ]; then
+  cp -R "$SCRIPT_DIR/core/"* "$CORE_DIR/"
+  cp "$SCRIPT_DIR/duytai-native-host.sh" "$HOST_SH"
 else
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
   cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" \
@@ -68,13 +71,14 @@ EOF
 
 if [ -d "$APP_SRC" ]; then
   xattr -cr "$APP_SRC" 2>/dev/null || true
-  codesign --verify --deep --strict "$APP_SRC" 2>/dev/null || codesign --force --deep --sign - "$APP_SRC" 2>/dev/null || true
+  codesign --verify --strict "$APP_SRC" 2>/dev/null || codesign --force --options runtime --sign - "$APP_SRC" 2>/dev/null || true
 fi
 xattr -cr "$SUPPORT_DIR" 2>/dev/null || true
 
-LAUNCH_AGENT="$HOME/Library/LaunchAgents/com.doanduy.duytai.plist"
-mkdir -p "$HOME/Library/LaunchAgents"
-cat > "$LAUNCH_AGENT" << EOF
+if [ -x "$APP_SRC/Contents/MacOS/Duytai" ]; then
+  LAUNCH_AGENT="$HOME/Library/LaunchAgents/com.doanduy.duytai.plist"
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$LAUNCH_AGENT" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -89,8 +93,11 @@ cat > "$LAUNCH_AGENT" << EOF
 </dict>
 </plist>
 EOF
+  echo "-> Registered LaunchAgent auto-start: $LAUNCH_AGENT"
+else
+  echo "-> Note: Copy Duytai.app into /Applications and re-run to register LaunchAgent auto-start."
+fi
 
 echo "-> Registered Native Messaging for Chrome, Edge, Brave, CocCoc, Vivaldi, Arc, Firefox"
-echo "-> Registered LaunchAgent auto-start: $LAUNCH_AGENT"
 echo "-> Ready! Extension ID: $EXT_ID"
 # [/VERIFIED-GOLDEN]

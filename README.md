@@ -2,7 +2,7 @@
   <img src="assets/duytai-logo-256.png" width="128" height="128" alt="Duytai Downloader Logo" />
 </p>
 
-<h1 align="center">Duytai Downloader (v7.5)</h1>
+<h1 align="center">Duytai Downloader (v7.7.0)</h1>
 
 <p align="center">
   <b>Động cơ tăng tốc tải xuống đa nền tảng — Kiến trúc Hybrid Native có Chữ Ký Số (Code Signing) cho Windows, macOS & Android</b>
@@ -12,13 +12,13 @@
 
 ## ⚙️ Cấu Hình Hệ Thống & Thông Số Kỹ Thuật Theo Từng Nền Tảng
 
-Mọi phiên bản được biên dịch native và ký số xác thực riêng cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.5**:
+Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.7.0**:
 
 | Thông Số Cấu Hình | **Windows (Desktop 64-Bit)** | **macOS (Universal App)** | **Android (Mobile Native)** |
 | :--- | :--- | :--- | :--- |
 | **Tệp Thực Thi / Bộ Cài** | `Duytai.exe` (`PE32+ x86_64`) / `Duytai-Setup.exe` | `Duytai.app` -> `Duytai-macOS-Universal.dmg` | `Duytai-Android.apk` (`com.doanduy.duytai`) |
-| **Chữ Ký Số & Bảo Mật OS** | Authenticode RSA-2048 SHA-256 (`DOANDUY Software`) + `asInvoker` Manifest + Gỡ `Zone.Identifier` | Hardened Runtime `codesign` + `entitlements.plist` + Gỡ `com.apple.quarantine` | APK Signature Scheme **v1 + v2 + v3 + v4** (RSA-2048) + R8 Minify |
-| **Ngôn Ngữ & UI Host** | C# WinForms + Edge WebView2 (`HyperIDM.cs`) | Swift Cocoa AppKit + `WKWebView` (`DuytaiMac.swift`) | Kotlin Native UI + Foreground Service (`dataSync`) |
+| **Chữ Ký Số & Bảo Mật OS** | `asInvoker` Manifest + PipeSecurity ACL + Authenticode (CI PFX) | Hardened Runtime `codesign` + Minimal Entitlements | APK Signature Scheme **v1 + v2 + v3 + v4** + R8 Minify |
+| **Ngôn Ngữ & UI Host** | C# WinForms Native UI (`HyperIDM.cs`) + Web Dashboard | Swift Cocoa AppKit + `WKWebView` (`DuytaiMac.swift`) | Kotlin Native UI + Foreground Service (`dataSync`) |
 | **Kiến Trúc CPU** | x64 (64-bit Native) | Universal Binary (`arm64` Apple Silicon M1–M4 + `x86_64` Intel) | `arm64-v8a` / `armeabi-v7a` / `x86_64` |
 | **Hệ Điều Hành Tối Thiểu** | Windows 10 / 11 (64-bit) | macOS 11.0 Big Sur trở lên | Android 8.0 (`API 26`) – Android 15 (`API 35`) |
 | **Động Cơ Tải Đa Luồng** | Node.js Core (`engine.js`) — **64 / 128 luồng** song song | Node.js Core (`engine.js`) — **64 / 128 luồng** song song | Kotlin Coroutines + `FileChannel` — **32 / 64 / 128 luồng** |
@@ -30,7 +30,7 @@ Mọi phiên bản được biên dịch native và ký số xác thực riêng 
 
 ---
 
-## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.5)
+## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.7.0)
 
 1. **Wave-0 Parallel Segment & Dynamic Work-Stealing**:
    - Chia tệp thành tối đa **64 hoặc 128 phân đoạn** ngay sau bước `HEAD` / `Range: bytes=0-0`.
@@ -52,7 +52,7 @@ Mọi phiên bản được biên dịch native và ký số xác thực riêng 
 - **Extension Manifest V3 (`extension/`)**:
   - Mã cố định: `knpgakkbngbpcijjehpjflnflccdlaon` (hỗ trợ Google Chrome, Microsoft Edge, Cốc Cốc, Brave, Vivaldi, Arc và Firefox).
   - Giao tiếp qua **Native Messaging (`com.duytai.idm`)** bảo vệ bằng Origin Whitelist (`127.0.0.1`, `localhost`, `chrome-extension://`, `moz-extension://`).
-  - Bắt liên kết ngay ở pha tiền tải (`document_start` + `downloads.onDeterminingFilename`), không để trình duyệt tạo tệp rác "Đã hủy".
+  - Bắt liên kết ngay ở pha tiền tải (`document_start` Pre-Click + `downloads.onCreated` + Closed Shadow DOM Widget), không để trình duyệt tạo tệp rác "Đã hủy".
 - **Hỗ trợ >60 định dạng tệp & Phân loại tự động**:
   - `Firmware_ISO`: `.ipsw`, `.iso`, `.img`, `.bin`, `.dmg`, `.pkg`, `.msu`
   - `Compressed`: `.zip`, `.rar`, `.7z`, `.gz`, `.gzip`, `.bz2`, `.tar`, `.z`, `.arj`, `.lzh`, `.ace`, `.sea`, `.sit`, `.sitx`, `.xz`, `.zst`, `.r0*`, `.r1*`
@@ -67,11 +67,12 @@ Mọi phiên bản được biên dịch native và ký số xác thực riêng 
 
 ### 1. Windows 10 / 11 (64-Bit)
 - Tải **`Duytai-Setup.exe`** từ mục [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases) và chạy trực tiếp.
-- Trình cài đặt tự động triển khai vào `%LOCALAPPDATA%\Programs\Duytai`, đăng ký Native Messaging cho trình duyệt, giao thức `duytai://`, lệnh CLI `duytai` và biểu tượng Desktop/System Tray.
+- Trình cài đặt tự động triển khai vào `%LOCALAPPDATA%\Programs\Duytai`, đăng ký Native Messaging cho trình duyệt, giao thức `duytai://`, lệnh CLI `duytai-cli` và biểu tượng Desktop/System Tray.
 - **Lệnh CLI nhanh**:
   ```powershell
-  duytai "https://example.com/file.zip" 64
+  duytai-cli "https://example.com/file.zip" 64
   ```
+- *(Yêu cầu Node.js >=22.5.0; trình cài đặt tự động cài đặt Node.js LTS nếu máy chưa có).*
 
 ### 2. MacBook (macOS Apple Silicon & Intel)
 - Tải **`Duytai-macOS-Universal.dmg`** từ [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases), kéo `Duytai.app` vào `/Applications`.
@@ -79,7 +80,7 @@ Mọi phiên bản được biên dịch native và ký số xác thực riêng 
   ```bash
   bash /Applications/Duytai.app/Contents/Resources/Install-Duytai-macOS.sh
   ```
-- *(Yêu cầu máy Mac đã cài Node.js 20+ via Homebrew `brew install node` hoặc `nodejs.org`).*
+- *(Yêu cầu máy Mac đã cài Node.js >=22.5.0 via Homebrew `brew install node` hoặc `nodejs.org`).*
 
 ### 3. Android (8.0 – 15)
 - Tải **`Duytai-Android.apk`** từ [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases) và cài đặt trực tiếp.

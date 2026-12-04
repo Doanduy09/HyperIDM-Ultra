@@ -33,6 +33,7 @@ class DownloadForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var idleStopJob: Job? = null
     private var isInForeground = false
+    private var lastNotifyAt = 0L
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate() {
@@ -47,30 +48,33 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        promoteToForeground("Duytai Engine v7.5 sẵn sàng (64/128 luồng)")
+        promoteToForeground("Duytai Engine v7.7.0 sẵn sàng (64/128 luồng)")
 
         val url = intent?.getStringExtra(EXTRA_URL)
         val threads = intent?.getIntExtra(EXTRA_THREADS, 64) ?: 64
         if (!url.isNullOrBlank()) {
             engine.enqueue(url, maxConnections = threads, startImmediately = true)
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun promoteToForeground(text: String) {
         val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            isInForeground = true
+            lastNotifyAt = System.currentTimeMillis()
         }
-        isInForeground = true
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15 (API 35) dataSync 6h foreground quota guard
         engine.pauseAll()
-        stopForeground(STOP_FOREGROUND_DETACH)
+        runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
         isInForeground = false
         stopSelf(startId)
     }
@@ -93,13 +97,17 @@ class DownloadForegroundService : Service() {
                     idleStopJob?.cancel()
                     idleStopJob = null
                     acquireWakeLock()
-                    val first = active.first()
-                    val spd = FormatCatalog.formatBytes(engine.aggregateSpeedBps) + "/s"
-                    val summary = "${active.size} file • ${first.progressPercent}% • $spd"
-                    if (!isInForeground) {
-                        promoteToForeground(summary)
-                    } else {
-                        nm.notify(NOTIF_ID, buildNotification(summary))
+                    val now = System.currentTimeMillis()
+                    if (!isInForeground || now - lastNotifyAt >= 1000L) {
+                        val first = active.first()
+                        val spd = FormatCatalog.formatBytes(engine.aggregateSpeedBps) + "/s"
+                        val summary = "${active.size} file • ${first.progressPercent}% • $spd"
+                        if (!isInForeground) {
+                            promoteToForeground(summary)
+                        } else {
+                            runCatching { nm.notify(NOTIF_ID, buildNotification(summary)) }
+                            lastNotifyAt = now
+                        }
                     }
                 } else {
                     releaseWakeLock()
@@ -109,6 +117,7 @@ class DownloadForegroundService : Service() {
                             if (engine.activeDownloadCount == 0) {
                                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                                 isInForeground = false
+                                stopSelf()
                             }
                             idleStopJob = null
                         }
@@ -119,10 +128,12 @@ class DownloadForegroundService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Duytai::DownloadLock").apply {
-            acquire(10 * 60 * 1000L)
+        runCatching {
+            val wl = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Duytai::DownloadLock")
+                .apply { setReferenceCounted(false) }
+                .also { wakeLock = it }
+            wl.acquire(10 * 60 * 1000L)
         }
     }
 

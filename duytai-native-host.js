@@ -1,4 +1,4 @@
-// [VERIFIED-GOLDEN: part5-duytai-native-messaging-host | 2026-11-26 | DO NOT MODIFY UNLESS TARGETED]
+// [VERIFIED-GOLDEN: part5-duytai-native-messaging-host | 2026-12-04 | DO NOT MODIFY UNLESS TARGETED]
 // Duytai 64-Bit Native Messaging Host (Chrome / Edge / CocCoc / Brave / Firefox stdio bridge)
 const http = require('http');
 const fs = require('fs');
@@ -6,7 +6,8 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const PORT = parseInt(process.env.HYPER_IDM_PORT || '17890', 10);
+const parsedPort = parseInt(process.env.HYPER_IDM_PORT || '17890', 10);
+const PORT = Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort < 65536 ? parsedPort : 17890;
 
 function readAuthToken() {
   const userHome = process.env.USERPROFILE || process.env.HOME || os.homedir();
@@ -33,15 +34,20 @@ function readAuthToken() {
 let buf = Buffer.alloc(0);
 let pendingCount = 0;
 let stdinEnded = false;
+let lastWakeAt = 0;
 
 function maybeExit() {
   if (stdinEnded && pendingCount <= 0) {
-    process.exit(0);
+    process.exitCode = 0;
+    process.stdout.end();
   }
 }
 
 function sendNativeMessage(obj) {
-  const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+  let payload = Buffer.from(JSON.stringify(obj), 'utf8');
+  if (payload.length > 1024 * 1024 - 4) {
+    payload = Buffer.from(JSON.stringify({ ok: false, error: 'Native response exceeded 1MB limit' }), 'utf8');
+  }
   const header = Buffer.alloc(4);
   header.writeUInt32LE(payload.length, 0);
   process.stdout.write(Buffer.concat([header, payload]));
@@ -60,15 +66,19 @@ function postIntercept(msg) {
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': data.length,
-        'X-Duytai-Token': token
+        'X-Duytai-Token': token,
+        'X-Duytai-Extension': '1'
       },
       timeout: 2500
     }, (res) => {
+      res.setEncoding('utf8');
       let body = '';
-      res.on('data', d => { body += d; });
+      res.on('data', d => { if (body.length < 256 * 1024) body += d; });
       res.on('end', () => {
         if (res.statusCode < 200 || res.statusCode >= 300) {
-          return reject(new Error(`HTTP ${res.statusCode}`));
+          const err = new Error(`HTTP ${res.statusCode}`);
+          err.statusCode = res.statusCode;
+          return reject(err);
         }
         try { resolve(JSON.parse(body)); } catch { resolve({ ok: true }); }
       });
@@ -80,14 +90,25 @@ function postIntercept(msg) {
 }
 
 function tryWakeDuytai() {
+  const now = Date.now();
+  if (now - lastWakeAt < 5000) return;
+  lastWakeAt = now;
   try {
     if (process.platform === 'win32') {
       const exe = path.join(__dirname, 'Duytai.exe');
-      spawn('explorer.exe', [exe], { detached: true, stdio: 'ignore' }).unref();
+      if (fs.existsSync(exe)) {
+        spawn(exe, ['--tray'], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      } else {
+        spawn(process.execPath, ['--max-old-space-size=384', path.join(__dirname, 'server.js')], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true
+        }).unref();
+      }
     } else if (process.platform === 'darwin') {
       spawn('open', ['-a', 'Duytai'], { detached: true, stdio: 'ignore' }).unref();
     } else {
-      spawn(process.execPath, [path.join(__dirname, 'server.js')], { detached: true, stdio: 'ignore' }).unref();
+      spawn(process.execPath, ['--max-old-space-size=384', path.join(__dirname, 'server.js')], { detached: true, stdio: 'ignore' }).unref();
     }
   } catch {}
 }
@@ -97,7 +118,7 @@ async function handleMessage(msg) {
   try {
     if (msg && msg.action === 'get-token') {
       let tok = readAuthToken();
-      if (!tok) {
+      if (!tok && msg.allowWake === true) {
         tryWakeDuytai();
         for (let i = 0; i < 8; i++) {
           await new Promise(r => setTimeout(r, 450));
@@ -110,7 +131,10 @@ async function handleMessage(msg) {
     }
     const res = await postIntercept(msg);
     sendNativeMessage({ ok: true, ...res });
-  } catch {
+  } catch (err) {
+    if (err && (err.statusCode === 400 || err.statusCode === 403)) {
+      return sendNativeMessage({ ok: false, error: err.message });
+    }
     tryWakeDuytai();
     for (let i = 0; i < 8; i++) {
       await new Promise(r => setTimeout(r, 450));
@@ -118,7 +142,11 @@ async function handleMessage(msg) {
         const res = await postIntercept(msg);
         sendNativeMessage({ ok: true, wokeApp: true, ...res });
         return;
-      } catch {}
+      } catch (retryErr) {
+        if (retryErr && (retryErr.statusCode === 400 || retryErr.statusCode === 403)) {
+          return sendNativeMessage({ ok: false, error: retryErr.message });
+        }
+      }
     }
     sendNativeMessage({ ok: false, error: 'Duytai daemon unavailable' });
   } finally {

@@ -12,6 +12,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -26,9 +28,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
 [assembly: AssemblyTrademark("Duytai")]
-[assembly: AssemblyVersion("7.6.1.0")]
-[assembly: AssemblyFileVersion("7.6.1.0")]
-[assembly: AssemblyInformationalVersion("7.6.1")]
+[assembly: AssemblyVersion("7.7.0.0")]
+[assembly: AssemblyFileVersion("7.7.0.0")]
+[assembly: AssemblyInformationalVersion("7.7.0")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDM
@@ -256,15 +258,44 @@ namespace HyperIDM
                     string raw = a.Substring(prefixLen).TrimStart('/');
                     if (raw.StartsWith("download?", StringComparison.OrdinalIgnoreCase))
                     {
-                        Match m = Regex.Match(raw, @"(?:^|&)url=([^&]+)", RegexOptions.IgnoreCase);
-                        if (m.Success) return Uri.UnescapeDataString(m.Groups[1].Value);
+                        string query = raw.Substring("download?".Length);
+                        Match m = Regex.Match(query, @"(?:^|&)url=([^&]+)", RegexOptions.IgnoreCase);
+                        if (m.Success)
+                        {
+                            try
+                            {
+                                string decoded = Uri.UnescapeDataString(m.Groups[1].Value).Trim();
+                                Uri parsed;
+                                if (Uri.TryCreate(decoded, UriKind.Absolute, out parsed) &&
+                                    (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps))
+                                {
+                                    return parsed.AbsoluteUri;
+                                }
+                            }
+                            catch { }
+                        }
+                        continue;
                     }
-                    if (!raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                        !raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    if (raw.IndexOf("://", StringComparison.Ordinal) >= 0)
                     {
-                        raw = "https://" + raw;
+                        Uri parsedRaw;
+                        if (Uri.TryCreate(raw, UriKind.Absolute, out parsedRaw) &&
+                            (parsedRaw.Scheme == Uri.UriSchemeHttp || parsedRaw.Scheme == Uri.UriSchemeHttps))
+                        {
+                            return parsedRaw.AbsoluteUri;
+                        }
+                        continue;
                     }
-                    return raw;
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        Uri prefixed;
+                        if (Uri.TryCreate("https://" + raw, UriKind.Absolute, out prefixed) &&
+                            (prefixed.Scheme == Uri.UriSchemeHttp || prefixed.Scheme == Uri.UriSchemeHttps))
+                        {
+                            return prefixed.AbsoluteUri;
+                        }
+                    }
+                    continue;
                 }
 
                 if (a.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
@@ -306,10 +337,18 @@ namespace HyperIDM
                 using (TcpClient client = new TcpClient())
                 {
                     IAsyncResult result = client.BeginConnect("127.0.0.1", Port, null, null);
-                    bool success = result.AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(800));
-                    if (!success) return false;
-                    client.EndConnect(result);
-                    return true;
+                    WaitHandle wh = result.AsyncWaitHandle;
+                    try
+                    {
+                        bool success = wh.WaitOne(TimeSpan.FromMilliseconds(800));
+                        if (!success) return false;
+                        client.EndConnect(result);
+                        return true;
+                    }
+                    finally
+                    {
+                        try { wh.Close(); } catch { }
+                    }
                 }
             }
             catch
@@ -548,6 +587,7 @@ namespace HyperIDM
         public string FileName;
         public string Referrer;
         public string Source;
+        public string VideoQuality;
         public Dictionary<string, string> Headers;
     }
 
@@ -609,6 +649,7 @@ namespace HyperIDM
 
     internal sealed class JobsSnapshotResponse
     {
+        public long Revision = -1;
         public string DefaultSaveDir;
         public long GlobalLimitBps;
         public List<JobSnapshot> Jobs = new List<JobSnapshot>();
@@ -659,7 +700,42 @@ namespace HyperIDM
         private Process serverProcess = null;
         private IntPtr engineJobHandle = IntPtr.Zero;
         private DateTime lastServerStartAttempt = DateTime.MinValue;
+        private readonly object engineLock = new object();
         private Thread pipeThread;
+        private int monitorTickCounter = 0;
+        private bool hasIdmRegKey = true;
+
+        private static readonly object authTokenLock = new object();
+        private static string cachedAuthToken = "";
+        private static DateTime cachedAuthTokenCheckedUtc = DateTime.MinValue;
+        private static DateTime cachedAuthTokenMtimeUtc = DateTime.MinValue;
+
+        private static readonly HashSet<string> DangerousFileExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".msi", ".msu", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe",
+            ".js", ".jse", ".wsf", ".wsh", ".hta", ".scr", ".pif", ".com", ".reg",
+            ".cpl", ".msc", ".jar", ".lnk", ".url", ".scf", ".library-ms", ".searchconnector-ms", ".appref-ms"
+        };
+
+        internal static bool IsDangerousFile(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath)) return false;
+            try
+            {
+                string trimmed = filePath.Trim().TrimEnd('.', ' ');
+                int adsIdx = trimmed.IndexOf(':', 2);
+                if (adsIdx > 0) return true;
+                string ext = Path.GetExtension(trimmed);
+                return !string.IsNullOrEmpty(ext) && DangerousFileExts.Contains(ext);
+            }
+            catch { return false; }
+        }
+
+        internal void RememberClipboardText(string text)
+        {
+            lastClipboardText = text ?? "";
+            try { lastClipboardSeq = GetClipboardSequenceNumber(); } catch { }
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
@@ -794,6 +870,9 @@ namespace HyperIDM
             ToolStripMenuItem menuOpenFolder = new ToolStripMenuItem("Mở thư mục Tải xuống (Downloads\\Duytai)");
             menuOpenFolder.Click += delegate { OpenDownloadsFolder(); };
 
+            ToolStripMenuItem menuUpdate = new ToolStripMenuItem("Kiểm tra cập nhật (GitHub)...");
+            menuUpdate.Click += delegate { CheckForUpdatesAsync(mainForm); };
+
             ToolStripMenuItem menuExit = new ToolStripMenuItem("Thoát hoàn toàn Duytai");
             menuExit.Click += delegate { ExitApplication(); };
 
@@ -807,6 +886,7 @@ namespace HyperIDM
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add(menuPauseAll);
             trayMenu.Items.Add(menuOpenFolder);
+            trayMenu.Items.Add(menuUpdate);
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add(menuExit);
 
@@ -829,7 +909,14 @@ namespace HyperIDM
 
             InitIdmRegistrySnapshot();
             LoadUserSettings();
-            EnsureServerRunningSync(3500);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    if (!isExiting && !Program.IsServerRunning()) StartEngineDaemon();
+                }
+                catch { }
+            });
             StartPipeListener();
 
             monitorTimer = new System.Windows.Forms.Timer();
@@ -1118,16 +1205,42 @@ namespace HyperIDM
         {
             pipeThread = new Thread(delegate()
             {
+                PipeSecurity pipeSec = null;
+                try
+                {
+                    pipeSec = new PipeSecurity();
+                    SecurityIdentifier currentUser = WindowsIdentity.GetCurrent().User;
+                    if (currentUser != null)
+                    {
+                        pipeSec.AddAccessRule(new PipeAccessRule(currentUser, PipeAccessRights.FullControl, AccessControlType.Allow));
+                    }
+                    pipeSec.AddAccessRule(new PipeAccessRule(
+                        new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+                        PipeAccessRights.FullControl,
+                        AccessControlType.Deny));
+                }
+                catch { pipeSec = null; }
+
                 while (!isExiting)
                 {
                     try
                     {
-                        using (NamedPipeServerStream server = new NamedPipeServerStream(
-                            Program.PipeName,
-                            PipeDirection.In,
-                            4,
-                            PipeTransmissionMode.Byte,
-                            PipeOptions.None))
+                        using (NamedPipeServerStream server = pipeSec != null
+                            ? new NamedPipeServerStream(
+                                Program.PipeName,
+                                PipeDirection.In,
+                                4,
+                                PipeTransmissionMode.Byte,
+                                PipeOptions.None,
+                                4096,
+                                4096,
+                                pipeSec)
+                            : new NamedPipeServerStream(
+                                Program.PipeName,
+                                PipeDirection.In,
+                                4,
+                                PipeTransmissionMode.Byte,
+                                PipeOptions.None))
                         {
                             server.WaitForConnection();
                             if (isExiting) break;
@@ -1136,9 +1249,12 @@ namespace HyperIDM
                             {
                                 byte[] buf = new byte[4096];
                                 int read;
-                                while ((read = server.Read(buf, 0, buf.Length)) > 0)
+                                int total = 0;
+                                const int MaxPipeBytes = 16384;
+                                while (total < MaxPipeBytes && (read = server.Read(buf, 0, Math.Min(buf.Length, MaxPipeBytes - total))) > 0)
                                 {
                                     ms.Write(buf, 0, read);
+                                    total += read;
                                 }
                                 string msg = Encoding.UTF8.GetString(ms.ToArray()).Trim();
                                 if (!string.IsNullOrEmpty(msg) && !isExiting)
@@ -1173,9 +1289,12 @@ namespace HyperIDM
                     else if (msg.StartsWith("URL|", StringComparison.Ordinal))
                     {
                         string url = msg.Substring(4).Trim();
-                        if (!string.IsNullOrEmpty(url))
+                        Uri parsed;
+                        if (!string.IsNullOrEmpty(url) &&
+                            Uri.TryCreate(url, UriKind.Absolute, out parsed) &&
+                            (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps))
                         {
-                            ShowDownloadDialog(url, null, null, null, "Liên kết bên ngoài");
+                            ShowDownloadDialog(parsed.AbsoluteUri, null, null, null, "Liên kết bên ngoài");
                         }
                     }
                 }));
@@ -1203,9 +1322,11 @@ namespace HyperIDM
                 CheckClipboard();
             }
 
-            if (browserInterceptEnabled)
+            monitorTickCounter++;
+            if (browserInterceptEnabled && (monitorTickCounter % 3 == 0))
             {
-                PollBrowserInterceptQueueAsync();
+                bool checkReg = hasIdmRegKey ? (monitorTickCounter % 12 == 0) : (monitorTickCounter % 150 == 0);
+                PollBrowserInterceptQueueAsync(checkReg);
             }
         }
 
@@ -1215,7 +1336,12 @@ namespace HyperIDM
             {
                 using (RegistryKey dmKey = Registry.CurrentUser.OpenSubKey(@"Software\DownloadManager", false))
                 {
-                    if (dmKey == null) return;
+                    if (dmKey == null)
+                    {
+                        hasIdmRegKey = false;
+                        return;
+                    }
+                    hasIdmRegKey = true;
                     string[] names = dmKey.GetSubKeyNames();
                     for (int i = 0; i < names.Length; i++)
                     {
@@ -1244,7 +1370,12 @@ namespace HyperIDM
             {
                 using (RegistryKey dmKey = Registry.CurrentUser.OpenSubKey(@"Software\DownloadManager", false))
                 {
-                    if (dmKey == null) return;
+                    if (dmKey == null)
+                    {
+                        hasIdmRegKey = false;
+                        return;
+                    }
+                    hasIdmRegKey = true;
                     string[] names = dmKey.GetSubKeyNames();
                     for (int i = 0; i < names.Length; i++)
                     {
@@ -1302,22 +1433,20 @@ namespace HyperIDM
                                 if (!string.IsNullOrEmpty(referer)) hdrs["Referer"] = referer;
                                 if (!string.IsNullOrEmpty(ua)) hdrs["User-Agent"] = ua;
 
-                                if (CanPromptUrl(url0))
+                                string finalUrl = url0;
+                                string finalName = decodedName;
+                                string finalRef = referer;
+                                Dictionary<string, string> finalHdrs = hdrs.Count > 0 ? hdrs : null;
+                                RunOnUiThread(new MethodInvoker(delegate
                                 {
-                                    string finalName = decodedName;
-                                    string finalRef = referer;
-                                    Dictionary<string, string> finalHdrs = hdrs.Count > 0 ? hdrs : null;
-                                    RunOnUiThread(new MethodInvoker(delegate
-                                    {
-                                        if (isExiting) return;
-                                        ShowDownloadDialog(
-                                            url0,
-                                            string.IsNullOrEmpty(finalName) ? null : finalName,
-                                            finalRef,
-                                            finalHdrs,
-                                            "Bắt tự động từ Chrome/Edge");
-                                    }));
-                                }
+                                    if (isExiting || !CanPromptUrl(finalUrl)) return;
+                                    ShowDownloadDialog(
+                                        finalUrl,
+                                        string.IsNullOrEmpty(finalName) ? null : finalName,
+                                        finalRef,
+                                        finalHdrs,
+                                        "Bắt tự động từ Chrome/Edge");
+                                }));
                             }
                         }
                         catch { }
@@ -1355,101 +1484,126 @@ namespace HyperIDM
         {
             if (Program.IsServerRunning()) return;
             StartEngineDaemon();
-            int waited = 0;
-            while (waited < maxWaitMs)
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < maxWaitMs)
             {
                 if (Program.IsServerRunning()) return;
                 Thread.Sleep(150);
-                waited += 150;
             }
         }
 
         private void StartEngineDaemon()
         {
-            lastServerStartAttempt = DateTime.UtcNow;
-            try
-            {
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                string serverJs = Path.Combine(baseDir, "server.js");
-                if (!File.Exists(serverJs))
-                {
-                    string fallbackDir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        @"Programs\Duytai");
-                    string fallbackServer = Path.Combine(fallbackDir, "server.js");
-                    if (!File.Exists(fallbackServer))
-                    {
-                        fallbackDir = Path.Combine(
-                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                            @"Programs\HyperIDM");
-                        fallbackServer = Path.Combine(fallbackDir, "server.js");
-                    }
-                    if (File.Exists(fallbackServer))
-                    {
-                        baseDir = fallbackDir;
-                        serverJs = fallbackServer;
-                    }
-                }
-                if (!File.Exists(serverJs)) return;
-
-                string nodePath = @"C:\Program Files\nodejs\node.exe";
-                if (!File.Exists(nodePath))
-                {
-                    string nodeX86 = @"C:\Program Files (x86)\nodejs\node.exe";
-                    nodePath = File.Exists(nodeX86) ? nodeX86 : "node.exe";
-                }
-
-                if (serverProcess != null)
-                {
-                    try { serverProcess.Dispose(); } catch { }
-                    serverProcess = null;
-                }
-
-                ProcessStartInfo psi = new ProcessStartInfo
-                {
-                    FileName = nodePath,
-                    Arguments = "--max-old-space-size=384 \"" + serverJs + "\"",
-                    WorkingDirectory = baseDir,
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    WindowStyle = ProcessWindowStyle.Hidden
-                };
-                serverProcess = Process.Start(psi);
-                AttachProcessToKillJob(serverProcess);
-            }
-            catch (Exception ex)
+            lock (engineLock)
             {
                 try
                 {
-                    string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Duytai");
-                    Directory.CreateDirectory(logDir);
-                    File.AppendAllText(Path.Combine(logDir, "desktop-error.log"), DateTime.Now.ToString("s") + " [StartEngineDaemon] " + ex.Message + Environment.NewLine);
+                    if (serverProcess != null && !serverProcess.HasExited &&
+                        (DateTime.UtcNow - lastServerStartAttempt).TotalSeconds < 5.0)
+                    {
+                        return;
+                    }
                 }
                 catch { }
+                lastServerStartAttempt = DateTime.UtcNow;
+                try
+                {
+                    string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                    string serverJs = Path.Combine(baseDir, "server.js");
+                    if (!File.Exists(serverJs))
+                    {
+                        string fallbackDir = Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                            @"Programs\Duytai");
+                        string fallbackServer = Path.Combine(fallbackDir, "server.js");
+                        if (!File.Exists(fallbackServer))
+                        {
+                            fallbackDir = Path.Combine(
+                                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                @"Programs\HyperIDM");
+                            fallbackServer = Path.Combine(fallbackDir, "server.js");
+                        }
+                        if (File.Exists(fallbackServer))
+                        {
+                            baseDir = fallbackDir;
+                            serverJs = fallbackServer;
+                        }
+                    }
+                    if (!File.Exists(serverJs)) return;
+
+                    string nodePath = @"C:\Program Files\nodejs\node.exe";
+                    if (!File.Exists(nodePath))
+                    {
+                        string nodeX86 = @"C:\Program Files (x86)\nodejs\node.exe";
+                        nodePath = File.Exists(nodeX86) ? nodeX86 : "node.exe";
+                    }
+
+                    if (serverProcess != null)
+                    {
+                        try { serverProcess.Dispose(); } catch { }
+                        serverProcess = null;
+                    }
+
+                    ProcessStartInfo psi = new ProcessStartInfo
+                    {
+                        FileName = nodePath,
+                        Arguments = "--max-old-space-size=384 \"" + serverJs + "\"",
+                        WorkingDirectory = baseDir,
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                        WindowStyle = ProcessWindowStyle.Hidden
+                    };
+                    serverProcess = Process.Start(psi);
+                    AttachProcessToKillJob(serverProcess);
+                    InvalidateAuthTokenCache();
+                }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Duytai");
+                        Directory.CreateDirectory(logDir);
+                        File.AppendAllText(Path.Combine(logDir, "desktop-error.log"), DateTime.Now.ToString("s") + " [StartEngineDaemon] " + ex.Message + Environment.NewLine);
+                    }
+                    catch { }
+                }
             }
         }
 
         private void AttachProcessToKillJob(Process proc)
         {
             if (proc == null) return;
-            try
+            lock (engineLock)
             {
-                if (engineJobHandle == IntPtr.Zero)
+                try
                 {
-                    engineJobHandle = CreateJobObject(IntPtr.Zero, null);
+                    if (engineJobHandle == IntPtr.Zero)
+                    {
+                        engineJobHandle = CreateJobObject(IntPtr.Zero, null);
+                        if (engineJobHandle != IntPtr.Zero)
+                        {
+                            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                            info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                            SetInformationJobObject(engineJobHandle, 9, ref info, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
+                        }
+                    }
                     if (engineJobHandle != IntPtr.Zero)
                     {
-                        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-                        info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                        SetInformationJobObject(engineJobHandle, 9, ref info, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)));
+                        if (!AssignProcessToJobObject(engineJobHandle, proc.Handle))
+                        {
+                            int winErr = Marshal.GetLastWin32Error();
+                            string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Duytai");
+                            try
+                            {
+                                Directory.CreateDirectory(logDir);
+                                File.AppendAllText(Path.Combine(logDir, "desktop-error.log"), DateTime.Now.ToString("s") + " [AttachProcessToKillJob] Win32Error=" + winErr + Environment.NewLine);
+                            }
+                            catch { }
+                        }
                     }
                 }
-                if (engineJobHandle != IntPtr.Zero)
-                {
-                    AssignProcessToJobObject(engineJobHandle, proc.Handle);
-                }
+                catch { }
             }
-            catch { }
         }
 
         private void CheckClipboard()
@@ -1515,15 +1669,26 @@ namespace HyperIDM
         {
             if (activeDialogUrls.Contains(url)) return false;
 
+            DateTime now = DateTime.UtcNow;
+            if (recentPromptedUrls.Count > 64)
+            {
+                List<string> stale = new List<string>();
+                foreach (KeyValuePair<string, DateTime> kv in recentPromptedUrls)
+                {
+                    if ((now - kv.Value).TotalSeconds >= 60.0) stale.Add(kv.Key);
+                }
+                for (int i = 0; i < stale.Count; i++) recentPromptedUrls.Remove(stale[i]);
+            }
+
             DateTime lastShown;
             if (recentPromptedUrls.TryGetValue(url, out lastShown))
             {
-                if ((DateTime.UtcNow - lastShown).TotalSeconds < 6.0) return false;
+                if ((now - lastShown).TotalSeconds < 6.0) return false;
             }
             return true;
         }
 
-        private void PollBrowserInterceptQueueAsync()
+        private void PollBrowserInterceptQueueAsync(bool checkRegistry)
         {
             if (Interlocked.CompareExchange(ref pollingQueueFlag, 1, 0) != 0) return;
 
@@ -1531,7 +1696,7 @@ namespace HyperIDM
             {
                 try
                 {
-                    CheckIdmRegistryIntercept();
+                    if (checkRegistry) CheckIdmRegistryIntercept();
 
                     string json = HttpRequest("GET", Program.AppUrl + "/api/intercept-queue", null, 800);
                     if (string.IsNullOrEmpty(json)) return;
@@ -1547,7 +1712,7 @@ namespace HyperIDM
                             InterceptItem item = items[i];
                             if (!string.IsNullOrEmpty(item.Url) && CanPromptUrl(item.Url))
                             {
-                                ShowDownloadDialog(item.Url, item.FileName, item.Referrer, item.Headers, string.IsNullOrEmpty(item.Source) ? "Bắt link từ Trình duyệt" : item.Source);
+                                ShowDownloadDialog(item.Url, item.FileName, item.Referrer, item.Headers, string.IsNullOrEmpty(item.Source) ? "Bắt link từ Trình duyệt" : item.Source, item.VideoQuality);
                             }
                         }
                     }));
@@ -1597,6 +1762,7 @@ namespace HyperIDM
                     item.FileName = GetDictString(obj, "fileName");
                     item.Referrer = GetDictString(obj, "referrer");
                     item.Source = GetDictString(obj, "source");
+                    item.VideoQuality = GetDictString(obj, "videoQuality");
 
                     object headersObj;
                     if (obj.TryGetValue("headers", out headersObj))
@@ -1668,6 +1834,7 @@ namespace HyperIDM
             JobsSnapshotResponse resp = new JobsSnapshotResponse();
             if (root == null) return resp;
 
+            resp.Revision = GetDictLong(root, "revision", -1);
             resp.DefaultSaveDir = GetDictString(root, "defaultSaveDir") ?? GetBaseDownloadDir();
             resp.GlobalLimitBps = GetDictLong(root, "globalLimitBps", 0);
 
@@ -1790,6 +1957,11 @@ namespace HyperIDM
 
         internal void ShowDownloadDialog(string url, string suggestedFileName, string referrer, Dictionary<string, string> headers, string sourceLabel)
         {
+            ShowDownloadDialog(url, suggestedFileName, referrer, headers, sourceLabel, null);
+        }
+
+        internal void ShowDownloadDialog(string url, string suggestedFileName, string referrer, Dictionary<string, string> headers, string sourceLabel, string preferredQuality)
+        {
             string normalized = (url ?? "").Trim();
             if (!string.IsNullOrEmpty(normalized))
             {
@@ -1798,7 +1970,7 @@ namespace HyperIDM
                 recentPromptedUrls[normalized] = DateTime.UtcNow;
             }
 
-            DownloadFileInfoForm form = new DownloadFileInfoForm(this, normalized, suggestedFileName, referrer, headers, sourceLabel);
+            DownloadFileInfoForm form = new DownloadFileInfoForm(this, normalized, suggestedFileName, referrer, headers, sourceLabel, preferredQuality);
             form.FormClosed += delegate
             {
                 if (!string.IsNullOrEmpty(normalized))
@@ -1930,28 +2102,110 @@ namespace HyperIDM
             return Path.Combine(Path.Combine(profile, "Downloads"), "Duytai");
         }
 
+        internal static void InvalidateAuthTokenCache()
+        {
+            lock (authTokenLock)
+            {
+                cachedAuthToken = "";
+                cachedAuthTokenCheckedUtc = DateTime.MinValue;
+                cachedAuthTokenMtimeUtc = DateTime.MinValue;
+            }
+        }
+
         internal static string GetAuthToken()
         {
+            lock (authTokenLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                if (!string.IsNullOrEmpty(cachedAuthToken) && (now - cachedAuthTokenCheckedUtc).TotalSeconds < 5.0)
+                {
+                    return cachedAuthToken;
+                }
+                try
+                {
+                    string dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Duytai");
+                    string tokenFile = Path.Combine(dataDir, "auth.token");
+                    if (File.Exists(tokenFile))
+                    {
+                        DateTime mtime = File.GetLastWriteTimeUtc(tokenFile);
+                        if (!string.IsNullOrEmpty(cachedAuthToken) && mtime == cachedAuthTokenMtimeUtc)
+                        {
+                            cachedAuthTokenCheckedUtc = now;
+                            return cachedAuthToken;
+                        }
+                        string tok = File.ReadAllText(tokenFile, Encoding.UTF8).Trim();
+                        if (!string.IsNullOrEmpty(tok))
+                        {
+                            cachedAuthToken = tok;
+                            cachedAuthTokenMtimeUtc = mtime;
+                            cachedAuthTokenCheckedUtc = now;
+                            return tok;
+                        }
+                    }
+                    string fallbackFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "auth.token");
+                    if (File.Exists(fallbackFile))
+                    {
+                        string tok = File.ReadAllText(fallbackFile, Encoding.UTF8).Trim();
+                        if (!string.IsNullOrEmpty(tok))
+                        {
+                            cachedAuthToken = tok;
+                            cachedAuthTokenCheckedUtc = now;
+                            return tok;
+                        }
+                    }
+                }
+                catch { }
+                return cachedAuthToken ?? "";
+            }
+        }
+
+        internal static bool FetchHealthRevision(int timeoutMs, out long revision, out int activeJobs, out long totalSpeedBps, out long globalLimitBps)
+        {
+            revision = -1;
+            activeJobs = 0;
+            totalSpeedBps = 0;
+            globalLimitBps = 0;
             try
             {
-                string dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Duytai");
-                string tokenFile = Path.Combine(dataDir, "auth.token");
-                if (File.Exists(tokenFile))
-                {
-                    string tok = File.ReadAllText(tokenFile, Encoding.UTF8).Trim();
-                    if (!string.IsNullOrEmpty(tok)) return tok;
-                }
-                string fallbackFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "auth.token");
-                if (File.Exists(fallbackFile))
-                {
-                    return File.ReadAllText(fallbackFile, Encoding.UTF8).Trim();
-                }
+                string json = HttpRequest("GET", Program.AppUrl + "/api/health", null, timeoutMs);
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> d = js.DeserializeObject(json) as Dictionary<string, object>;
+                if (d == null) return false;
+                revision = GetDictLong(d, "revision", -1);
+                activeJobs = (int)GetDictLong(d, "activeJobs", 0);
+                totalSpeedBps = GetDictLong(d, "totalSpeedBps", 0);
+                globalLimitBps = GetDictLong(d, "globalLimitBps", 0);
+                return true;
             }
-            catch { }
-            return "";
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static JobSnapshot FetchSingleJob(string jobId, int timeoutMs)
+        {
+            if (string.IsNullOrEmpty(jobId)) return null;
+            string json = HttpRequest("GET", Program.AppUrl + "/api/jobs/" + Uri.EscapeDataString(jobId), null, timeoutMs);
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            js.MaxJsonLength = 8 * 1024 * 1024;
+            Dictionary<string, object> root = js.DeserializeObject(json) as Dictionary<string, object>;
+            if (root == null) return null;
+            object jobObj;
+            if (root.TryGetValue("job", out jobObj))
+            {
+                Dictionary<string, object> jd = jobObj as Dictionary<string, object>;
+                if (jd != null) return ParseJobSnapshot(jd);
+            }
+            return null;
         }
 
         internal static string HttpRequest(string method, string url, string jsonBody, int timeoutMs)
+        {
+            return HttpRequestInternal(method, url, jsonBody, timeoutMs, true);
+        }
+
+        private static string HttpRequestInternal(string method, string url, string jsonBody, int timeoutMs, bool allowAuthRetry)
         {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = method;
@@ -1974,12 +2228,100 @@ namespace HyperIDM
                 }
             }
 
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (Stream rs = resp.GetResponseStream())
-            using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+            try
             {
-                return sr.ReadToEnd();
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream rs = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                {
+                    return sr.ReadToEnd();
+                }
             }
+            catch (WebException wex)
+            {
+                HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                if (allowAuthRetry && errResp != null && errResp.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    try { errResp.Close(); } catch { }
+                    InvalidateAuthTokenCache();
+                    return HttpRequestInternal(method, url, jsonBody, timeoutMs, false);
+                }
+                throw;
+            }
+        }
+
+        internal void CheckForUpdatesAsync(IWin32Window owner)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://api.github.com/repos/Doanduy09/HyperIDM-Ultra/releases/latest");
+                    req.Method = "GET";
+                    req.Timeout = 8000;
+                    req.ReadWriteTimeout = 8000;
+                    req.UserAgent = "Duytai-64Bit-Updater";
+                    req.Accept = "application/vnd.github+json";
+
+                    string body;
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (Stream rs = resp.GetResponseStream())
+                    using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+                    {
+                        body = sr.ReadToEnd();
+                    }
+
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> d = js.DeserializeObject(body) as Dictionary<string, object>;
+                    string tag = (GetDictString(d, "tag_name") ?? "").Trim().TrimStart('v', 'V');
+                    string htmlUrl = GetDictString(d, "html_url") ?? "https://github.com/Doanduy09/HyperIDM-Ultra/releases/latest";
+                    string currentRaw = (Application.ProductVersion ?? "7.7.0").Split('+', '-')[0];
+
+                    Version latestVer, currentVer;
+                    bool hasUpdate = Version.TryParse(tag, out latestVer) && Version.TryParse(currentRaw, out currentVer) && latestVer > currentVer;
+
+                    RunOnUiThread(new MethodInvoker(delegate
+                    {
+                        if (isExiting) return;
+                        if (hasUpdate)
+                        {
+                            DialogResult dr = MessageBox.Show(
+                                owner,
+                                string.Format("Đã có phiên bản Duytai mới: v{0} (hiện tại: v{1}).\n\nBạn có muốn mở trang GitHub Releases để tải bản cập nhật không?", tag, currentRaw),
+                                "Cập nhật Duytai 64-Bit",
+                                MessageBoxButtons.YesNo,
+                                MessageBoxIcon.Information);
+                            if (dr == DialogResult.Yes && (htmlUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || htmlUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                try { Process.Start(new ProcessStartInfo { FileName = htmlUrl, UseShellExecute = true }); } catch { }
+                            }
+                        }
+                        else
+                        {
+                            MessageBox.Show(
+                                owner,
+                                string.Format("Duytai 64-Bit của bạn đang ở phiên bản mới nhất (v{0}).", currentRaw),
+                                "Kiểm tra cập nhật — Duytai",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Information);
+                        }
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    RunOnUiThread(new MethodInvoker(delegate
+                    {
+                        if (isExiting) return;
+                        MessageBox.Show(
+                            owner,
+                            "Không thể kiểm tra cập nhật lúc này: " + ex.Message,
+                            "Kiểm tra cập nhật — Duytai",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }));
+                }
+            });
         }
 
         internal static string ExtractHttpError(Exception ex)
@@ -2018,6 +2360,14 @@ namespace HyperIDM
                 for (int i = 0; i < copy.Count; i++)
                 {
                     try { copy[i].Close(); } catch { }
+                }
+                if (dropBoxForm != null && !dropBoxForm.IsDisposed)
+                {
+                    try { dropBoxForm.Close(); dropBoxForm.Dispose(); } catch { }
+                }
+                if (siteGrabberForm != null && !siteGrabberForm.IsDisposed)
+                {
+                    try { siteGrabberForm.Close(); siteGrabberForm.Dispose(); } catch { }
                 }
                 if (mainForm != null && !mainForm.IsDisposed)
                 {
@@ -2506,6 +2856,15 @@ namespace HyperIDM
                 }
             }
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { tip.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
     }
 
     internal sealed class MainIdmForm : Form
@@ -2537,6 +2896,7 @@ namespace HyperIDM
         private int lastActiveCount = 0;
         private long lastTotalSpeed = 0;
         private long lastGlobalLimitBps = 0;
+        private long lastStateRevision = -1;
         private ToolStripMenuItem menuCtxDeleteList;
         private ToolStripMenuItem menuCtxDeleteDisk;
 
@@ -2547,10 +2907,32 @@ namespace HyperIDM
 
             syncTimer = new System.Windows.Forms.Timer();
             syncTimer.Interval = 750;
-            syncTimer.Tick += delegate { TriggerImmediateRefresh(); };
-            syncTimer.Start();
+            syncTimer.Tick += delegate { TriggerImmediateRefresh(false); };
 
-            TriggerImmediateRefresh();
+            VisibleChanged += delegate { UpdateSyncTimerState(); };
+            Resize += delegate { UpdateSyncTimerState(); };
+
+            UpdateSyncTimerState();
+        }
+
+        private void UpdateSyncTimerState()
+        {
+            if (IsDisposed || agent.IsExiting) return;
+            bool activeUi = Visible && WindowState != FormWindowState.Minimized;
+            if (activeUi)
+            {
+                int desiredInterval = lastActiveCount > 0 ? 750 : 3500;
+                if (syncTimer.Interval != desiredInterval) syncTimer.Interval = desiredInterval;
+                if (!syncTimer.Enabled)
+                {
+                    syncTimer.Start();
+                    TriggerImmediateRefresh(true);
+                }
+            }
+            else
+            {
+                if (syncTimer.Enabled) syncTimer.Stop();
+            }
         }
 
         private void InitializeUi()
@@ -2609,10 +2991,14 @@ namespace HyperIDM
                             if (!File.Exists(flagFile))
                             {
                                 try { File.WriteAllText(flagFile, DateTime.Now.ToString("O")); } catch { }
-                                agent.ShowBalloon(
-                                    "Duytai 64-Bit v7.2 — Đa Trình Duyệt",
-                                    "Đã tự đăng ký Native Host cho " + string.Join(", ", browsers.ToArray()) + ". Vào Trợ giúp -> Cài Extension để bắt link không hiện Đã hủy!",
-                                    ToolTipIcon.Info);
+                                string browsersJoined = string.Join(", ", browsers.ToArray());
+                                agent.RunOnUiThread(new MethodInvoker(delegate
+                                {
+                                    agent.ShowBalloon(
+                                        "Duytai 64-Bit v" + Application.ProductVersion + " — Đa Trình Duyệt",
+                                        "Đã tự đăng ký Native Host cho " + browsersJoined + ". Vào Trợ giúp -> Cài Extension để bắt link không hiện Đã hủy!",
+                                        ToolTipIcon.Info);
+                                }));
                             }
                         }
                     }
@@ -2716,10 +3102,14 @@ namespace HyperIDM
             {
                 OpenBrowserExtensionInstaller();
             });
+            mHelp.DropDownItems.Add("Kiểm tra cập nhật (GitHub Releases)...", null, delegate
+            {
+                agent.CheckForUpdatesAsync(this);
+            });
             mHelp.DropDownItems.Add("Giới thiệu Duytai 64-Bit", null, delegate
             {
                 agent.ShowBalloon(
-                    "Duytai 64-Bit (DOANDUY)",
+                    "Duytai 64-Bit v" + Application.ProductVersion + " (DOANDUY)",
                     "Engine: 64/128-Luồng + Sparse Pre-Allocation • Tự động bắt link Clipboard & Trình duyệt.",
                     ToolTipIcon.Info);
             });
@@ -3059,22 +3449,24 @@ namespace HyperIDM
 
             for (int i = 0; i < colors.Length; i++)
             {
-                Bitmap bmp = new Bitmap(16, 16, PixelFormat.Format32bppArgb);
-                using (Graphics g = Graphics.FromImage(bmp))
+                using (Bitmap bmp = new Bitmap(16, 16, PixelFormat.Format32bppArgb))
                 {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.Clear(Color.Transparent);
-                    using (SolidBrush tabBrush = new SolidBrush(colors[i]))
+                    using (Graphics g = Graphics.FromImage(bmp))
                     {
-                        g.FillRectangle(tabBrush, 2, 3, 5, 3);
-                        g.FillRectangle(tabBrush, 2, 5, 12, 8);
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.Clear(Color.Transparent);
+                        using (SolidBrush tabBrush = new SolidBrush(colors[i]))
+                        {
+                            g.FillRectangle(tabBrush, 2, 3, 5, 3);
+                            g.FillRectangle(tabBrush, 2, 5, 12, 8);
+                        }
+                        using (Pen outline = new Pen(Color.FromArgb(180, 30, 41, 59), 0.8f))
+                        {
+                            g.DrawRectangle(outline, 2, 5, 11, 7);
+                        }
                     }
-                    using (Pen outline = new Pen(Color.FromArgb(180, 30, 41, 59), 0.8f))
-                    {
-                        g.DrawRectangle(outline, 2, 5, 11, 7);
-                    }
+                    list.Images.Add(bmp);
                 }
-                list.Images.Add(bmp);
             }
             return list;
         }
@@ -3150,7 +3542,12 @@ namespace HyperIDM
                 JobSnapshot job = GetSelectedJob();
                 if (job != null && !string.IsNullOrEmpty(job.Url))
                 {
-                    try { Clipboard.SetText(job.Url); } catch { }
+                    try
+                    {
+                        Clipboard.SetText(job.Url);
+                        agent.RememberClipboardText(job.Url);
+                    }
+                    catch { }
                 }
             });
             rowContextMenu.Items.Add("Chọn tất cả (Ctrl+A)", null, delegate { SelectAllFilteredJobs(); });
@@ -3197,21 +3594,42 @@ namespace HyperIDM
 
         internal void TriggerImmediateRefresh()
         {
+            TriggerImmediateRefresh(true);
+        }
+
+        internal void TriggerImmediateRefresh(bool forceFull)
+        {
             if (IsDisposed || agent.IsExiting) return;
+            if (!Visible || WindowState == FormWindowState.Minimized) return;
             if (Interlocked.CompareExchange(ref syncBusyFlag, 1, 0) != 0) return;
+
+            long knownRev = lastStateRevision;
+            bool tryHealthSkip = !forceFull && lastActiveCount == 0 && knownRev >= 0;
 
             ThreadPool.QueueUserWorkItem(delegate
             {
                 JobsSnapshotResponse snapshot = null;
-                string err = null;
+                bool skippedUnchanged = false;
+                long healthSpeed = 0;
+                int healthActive = 0;
+                long healthLimit = 0;
                 try
                 {
-                    snapshot = TrayAgentContext.FetchJobsSnapshot(1800);
+                    if (tryHealthSkip)
+                    {
+                        long rev;
+                        if (TrayAgentContext.FetchHealthRevision(1000, out rev, out healthActive, out healthSpeed, out healthLimit) &&
+                            healthActive == 0 && rev == knownRev)
+                        {
+                            skippedUnchanged = true;
+                        }
+                    }
+                    if (!skippedUnchanged)
+                    {
+                        snapshot = TrayAgentContext.FetchJobsSnapshot(1800);
+                    }
                 }
-                catch (Exception ex)
-                {
-                    err = ex.Message;
-                }
+                catch { }
                 finally
                 {
                     Interlocked.Exchange(ref syncBusyFlag, 0);
@@ -3226,11 +3644,25 @@ namespace HyperIDM
                             if (IsDisposed || agent.IsExiting) return;
                             try
                             {
+                                if (skippedUnchanged)
+                                {
+                                    lblStatusEngine.Text = "● Engine: 127.0.0.1:17890 (Sẵn sàng)";
+                                    lblStatusEngine.ForeColor = Color.FromArgb(5, 150, 105);
+                                    if (lastGlobalLimitBps != healthLimit)
+                                    {
+                                        lastGlobalLimitBps = healthLimit;
+                                        RefreshStatusSummaryText();
+                                    }
+                                    UpdateSyncTimerState();
+                                    return;
+                                }
                                 if (snapshot != null)
                                 {
+                                    lastStateRevision = snapshot.Revision;
                                     lastJobs = snapshot.Jobs;
                                     RenderJobsGrid(lastJobs);
                                     UpdateStatusSummary(snapshot);
+                                    UpdateSyncTimerState();
                                 }
                                 else
                                 {
@@ -3550,6 +3982,15 @@ namespace HyperIDM
             if (job == null) return;
             if (!string.IsNullOrEmpty(job.FilePath) && File.Exists(job.FilePath))
             {
+                if (TrayAgentContext.IsDangerousFile(job.FilePath))
+                {
+                    TrayAgentContext.OpenFolderSelectFile(job.FilePath, job.SaveDir);
+                    agent.ShowBalloon(
+                        "Duytai — Bảo vệ tệp thực thi",
+                        "Đã mở thư mục và chọn sẵn \"" + Path.GetFileName(job.FilePath) + "\" thay vì chạy trực tiếp để bảo vệ an toàn máy tính.",
+                        ToolTipIcon.Info);
+                    return;
+                }
                 try { Process.Start(new ProcessStartInfo { FileName = job.FilePath, UseShellExecute = true }); } catch { }
             }
             else
@@ -3642,9 +4083,12 @@ namespace HyperIDM
                 TriggerImmediateRefresh();
                 if (!string.IsNullOrEmpty(firstError) && !IsDisposed)
                 {
-                    BeginInvoke(new MethodInvoker(delegate
+                    agent.RunOnUiThread(new MethodInvoker(delegate
                     {
-                        MessageBox.Show(this, firstError, "Không thể tải lại từ đầu — Duytai", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        if (!IsDisposed)
+                        {
+                            MessageBox.Show(this, firstError, "Không thể tải lại từ đầu — Duytai", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
                     }));
                 }
             });
@@ -3807,6 +4251,7 @@ namespace HyperIDM
 
             ThreadPool.QueueUserWorkItem(delegate
             {
+                string deleteErr = null;
                 try
                 {
                     JavaScriptSerializer js = new JavaScriptSerializer();
@@ -3816,13 +4261,20 @@ namespace HyperIDM
                     payload["moveToTrash"] = true;
                     TrayAgentContext.HttpRequest("POST", Program.AppUrl + "/api/jobs/batch-delete", js.Serialize(payload), 15000);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    deleteErr = TrayAgentContext.ExtractHttpError(ex);
+                }
                 finally
                 {
                     agent.RunOnUiThread(new MethodInvoker(delegate
                     {
                         for (int i = 0; i < ids.Count; i++) pendingDeleteIds.Remove(ids[i]);
                         TriggerImmediateRefresh();
+                        if (!string.IsNullOrEmpty(deleteErr) && !IsDisposed)
+                        {
+                            MessageBox.Show(this, "Lỗi khi xóa mục tải xuống: " + deleteErr, "Duytai", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
                     }));
                 }
             });
@@ -3880,7 +4332,7 @@ namespace HyperIDM
 
         private void OpenOptionsDialog()
         {
-            OptionsForm dlg = new OptionsForm(agent);
+            OptionsForm dlg = new OptionsForm(agent, lastGlobalLimitBps);
             dlg.TopMost = true;
             dlg.FormClosed += delegate
             {
@@ -4097,14 +4549,14 @@ namespace HyperIDM
                     "Trình duyệt phát hiện trên máy: " + browsersLabel + "\n" +
                     "Trạng thái Native Messaging Host (Chrome/Edge/Cốc Cốc/Brave/Firefox): ĐÃ TỰ ĐỘNG ĐĂNG KÝ.\n" +
                     "Extension ID cố định: " + DuytaiExtensionId + "\n\n" +
-                    "Đường dẫn Extension Duytai v7.2 đã được copy vào Clipboard:\n" + extDir + "\n\n" +
+                    "Đường dẫn Extension Duytai v" + Application.ProductVersion + " đã được copy vào Clipboard:\n" + extDir + "\n\n" +
                     "Google Chrome / Edge khóa không cho phần mềm tự sửa Secure Preferences để tự cài file unpacked nếu chưa qua Store.\n" +
                     "Chỉ cần làm đúng 1 lần (3 giây) trên trình duyệt:\n" +
                     "1. Ở tab Tiện ích mở rộng vừa mở, bật \"Developer mode\" (Chế độ nhà phát triển).\n" +
                     "2. Tắt bớt \"IDM Integration Module\" cũ để không bị hiện dòng \"Đã hủy\".\n" +
                     "3. Bấm \"Load unpacked\" (Tải tiện ích đã giải nén) -> Dán (Ctrl+V) đường dẫn -> Select Folder.\n\n" +
                     "Ngoài ra Duytai vẫn đang tự động bắt ngầm across mọi Profile của Chrome, Edge, Cốc Cốc, Brave & Opera!",
-                    "Cài Duytai Browser Extension (v7.2 — Đa Trình Duyệt)",
+                    "Cài Duytai Browser Extension (v" + Application.ProductVersion + " — Đa Trình Duyệt)",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
             }
@@ -4120,6 +4572,8 @@ namespace HyperIDM
             {
                 try { if (syncTimer != null) { syncTimer.Stop(); syncTimer.Dispose(); } } catch { }
                 try { if (treeImages != null) treeImages.Dispose(); } catch { }
+                try { if (rowContextMenu != null) rowContextMenu.Dispose(); } catch { }
+                try { if (quickTestMenu != null) quickTestMenu.Dispose(); } catch { }
             }
             base.Dispose(disposing);
         }
@@ -4460,15 +4914,7 @@ namespace HyperIDM
                 JobSnapshot found = null;
                 try
                 {
-                    JobsSnapshotResponse snap = TrayAgentContext.FetchJobsSnapshot(1500);
-                    for (int i = 0; i < snap.Jobs.Count; i++)
-                    {
-                        if (snap.Jobs[i].Id == jobId)
-                        {
-                            found = snap.Jobs[i];
-                            break;
-                        }
-                    }
+                    found = TrayAgentContext.FetchSingleJob(jobId, 1500);
                 }
                 catch { }
                 finally
@@ -4564,7 +5010,7 @@ namespace HyperIDM
 
             if (currentStatus == "completed")
             {
-                SetControlTextIfChanged(btnPauseResume, "Mở tệp");
+                SetControlTextIfChanged(btnPauseResume, "Mở thư mục");
                 SetControlTextIfChanged(btnCancelJob, "Đóng");
             }
             else if (currentStatus == "paused" || currentStatus == "error" || currentStatus == "queued")
@@ -4674,6 +5120,7 @@ namespace HyperIDM
                 return;
             }
             completionHandled = false;
+            try { pollTimer.Start(); } catch { }
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string errMsg = null;
@@ -4686,14 +5133,14 @@ namespace HyperIDM
                     errMsg = TrayAgentContext.ExtractHttpError(ex);
                 }
                 PollJobOnce();
-                agent.RefreshMainFormNow();
-                if (!string.IsNullOrEmpty(errMsg) && !IsDisposed)
+                agent.RunOnUiThread(new MethodInvoker(delegate
                 {
-                    BeginInvoke(new MethodInvoker(delegate
+                    agent.RefreshMainFormNow();
+                    if (!string.IsNullOrEmpty(errMsg) && !IsDisposed)
                     {
                         MessageBox.Show(this, errMsg, "Không thể tải lại từ đầu — Duytai", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    }));
-                }
+                    }
+                }));
             });
         }
 
@@ -4701,14 +5148,7 @@ namespace HyperIDM
         {
             if (currentStatus == "completed")
             {
-                if (!string.IsNullOrEmpty(currentFilePath) && File.Exists(currentFilePath))
-                {
-                    try { Process.Start(new ProcessStartInfo { FileName = currentFilePath, UseShellExecute = true }); } catch { }
-                }
-                else
-                {
-                    TrayAgentContext.OpenFolderSelectFile(currentFilePath, currentSaveDir);
-                }
+                TrayAgentContext.OpenFolderSelectFile(currentFilePath, currentSaveDir);
                 return;
             }
 
@@ -4730,12 +5170,12 @@ namespace HyperIDM
                         agent.RunOnUiThread(new MethodInvoker(delegate
                         {
                             if (!IsDisposed && btnPauseResume != null) btnPauseResume.Enabled = true;
+                            agent.RefreshMainFormNow();
                         }));
                     }
                     catch { }
                 }
                 PollJobOnce();
-                agent.RefreshMainFormNow();
             });
         }
 
@@ -4836,7 +5276,8 @@ namespace HyperIDM
             string suggestedFileName,
             string initialReferrer,
             Dictionary<string, string> initialHeaders,
-            string sourceLabel)
+            string sourceLabel,
+            string preferredQuality = null)
         {
             agent = ownerAgent;
             referrer = initialReferrer;
@@ -4850,6 +5291,18 @@ namespace HyperIDM
             {
                 txtFileName.Text = suggestedFileName;
                 userEditedFileName = true;
+            }
+            if (!string.IsNullOrEmpty(preferredQuality) && cmbQuality != null)
+            {
+                for (int qi = 0; qi < cmbQuality.Items.Count; qi++)
+                {
+                    QualityChoice qc = cmbQuality.Items[qi] as QualityChoice;
+                    if (qc != null && string.Equals(qc.Key, preferredQuality, StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmbQuality.SelectedIndex = qi;
+                        break;
+                    }
+                }
             }
             programmaticUpdate = false;
 
@@ -5151,7 +5604,14 @@ namespace HyperIDM
             if (string.IsNullOrEmpty(url)) return false;
             return url.IndexOf("youtube.com/watch", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    url.IndexOf("youtube.com/shorts/", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   url.IndexOf("youtu.be/", StringComparison.OrdinalIgnoreCase) >= 0;
+                   url.IndexOf("youtube.com/live/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   url.IndexOf("youtu.be/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   url.IndexOf("tiktok.com/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   url.IndexOf("facebook.com/watch", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   url.IndexOf("fb.watch/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   url.IndexOf("vimeo.com/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   url.IndexOf("bilibili.com/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   url.IndexOf(".m3u8", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private void ResetPresetQualities()
@@ -5265,6 +5725,7 @@ namespace HyperIDM
             {
                 try
                 {
+                    agent.EnsureServerRunningSync(2500);
                     JavaScriptSerializer js = new JavaScriptSerializer();
                     Dictionary<string, object> p = new Dictionary<string, object>();
                     p["url"] = urlToProbe;
@@ -5515,9 +5976,12 @@ namespace HyperIDM
         private TextBox txtFileTypes;
         private NumericUpDown numGlobalLimit;
 
-        public OptionsForm(TrayAgentContext ownerAgent)
+        private readonly long initialGlobalLimitKb;
+
+        public OptionsForm(TrayAgentContext ownerAgent, long currentGlobalLimitBps = 0)
         {
             agent = ownerAgent;
+            initialGlobalLimitKb = currentGlobalLimitBps > 0 ? Math.Min(1048576L, Math.Max(0L, currentGlobalLimitBps / 1024L)) : 0L;
             Text = "Tùy chọn & Định dạng tệp — Duytai 64-Bit";
             ClientSize = new Size(540, 415);
             StartPosition = FormStartPosition.CenterParent;
@@ -5592,7 +6056,7 @@ namespace HyperIDM
                 Size = new Size(130, 24),
                 Minimum = 0,
                 Maximum = 1048576,
-                Value = 0
+                Value = initialGlobalLimitKb
             };
 
             Button btnDefaultTypes = new Button { Text = "Khôi phục mặc định", Location = new Point(20, 362), Size = new Size(150, 32), UseVisualStyleBackColor = true };
@@ -5609,18 +6073,22 @@ namespace HyperIDM
                 agent.CatchAllFileFormats = chkCatchAllFormats.Checked;
                 agent.CustomFileTypes = txtFileTypes.Text;
 
-                long bps = (long)numGlobalLimit.Value * 1024L;
-                ThreadPool.QueueUserWorkItem(delegate
+                long newLimitKb = (long)numGlobalLimit.Value;
+                if (newLimitKb != initialGlobalLimitKb)
                 {
-                    try
+                    long bps = newLimitKb * 1024L;
+                    ThreadPool.QueueUserWorkItem(delegate
                     {
-                        JavaScriptSerializer js = new JavaScriptSerializer();
-                        Dictionary<string, object> p = new Dictionary<string, object>();
-                        p["bps"] = bps;
-                        TrayAgentContext.HttpRequest("POST", Program.AppUrl + "/api/limit", js.Serialize(p), 2500);
-                    }
-                    catch { }
-                });
+                        try
+                        {
+                            JavaScriptSerializer js = new JavaScriptSerializer();
+                            Dictionary<string, object> p = new Dictionary<string, object>();
+                            p["bps"] = bps;
+                            TrayAgentContext.HttpRequest("POST", Program.AppUrl + "/api/limit", js.Serialize(p), 2500);
+                        }
+                        catch { }
+                    });
+                }
                 DialogResult = DialogResult.OK;
                 Close();
             };
@@ -5760,6 +6228,45 @@ namespace HyperIDM
             btnClose.Click += delegate { Close(); };
 
             Controls.AddRange(new Control[] { tabs, btnGo, btnClose });
+            LoadSchedulerConfigAsync();
+        }
+
+        private void LoadSchedulerConfigAsync()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string json = TrayAgentContext.HttpRequest("GET", Program.AppUrl + "/api/scheduler", null, 2500);
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> d = js.DeserializeObject(json) as Dictionary<string, object>;
+                    if (d == null) return;
+                    bool en = TrayAgentContext.GetDictBool(d, "enabled", true);
+                    int maxC = (int)Math.Max(1, Math.Min(16, TrayAgentContext.GetDictLong(d, "maxConcurrent", 4)));
+                    int retryS = (int)Math.Max(10, Math.Min(3600, TrayAgentContext.GetDictLong(d, "autoRetryIntervalSec", 30)));
+                    string startT = TrayAgentContext.GetDictString(d, "startAtTime") ?? "";
+                    string stopT = TrayAgentContext.GetDictString(d, "stopAtTime") ?? "";
+                    bool autoAv = TrayAgentContext.GetDictBool(d, "autoAntivirusScan", true);
+                    string doneAct = (TrayAgentContext.GetDictString(d, "onCompleteAction") ?? "none").ToLowerInvariant();
+                    int doneIdx = 0;
+                    if (doneAct == "open-folder") doneIdx = 1;
+                    else if (doneAct == "sleep") doneIdx = 2;
+                    else if (doneAct == "shutdown") doneIdx = 3;
+
+                    agent.RunOnUiThread(new MethodInvoker(delegate
+                    {
+                        if (IsDisposed) return;
+                        chkEnableScheduler.Checked = en;
+                        numMaxConcurrent.Value = maxC;
+                        numRetrySec.Value = retryS;
+                        txtStartAt.Text = startT;
+                        txtStopAt.Text = stopT;
+                        chkAutoDefender.Checked = autoAv;
+                        if (doneIdx >= 0 && doneIdx < cmbDoneAction.Items.Count) cmbDoneAction.SelectedIndex = doneIdx;
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void AppendLine(string url)
@@ -5778,6 +6285,8 @@ namespace HyperIDM
             string startAt = (txtStartAt.Text ?? "").Trim();
             string stopAt = (txtStopAt.Text ?? "").Trim();
             bool autoAv = chkAutoDefender.Checked;
+            int doneIdx = cmbDoneAction.SelectedIndex;
+            string doneAction = doneIdx == 1 ? "open-folder" : (doneIdx == 2 ? "sleep" : (doneIdx == 3 ? "shutdown" : "none"));
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -5793,6 +6302,7 @@ namespace HyperIDM
                     sp["startAtTime"] = startAt;
                     sp["stopAtTime"] = stopAt;
                     sp["autoAntivirusScan"] = autoAv;
+                    sp["onCompleteAction"] = doneAction;
                     TrayAgentContext.HttpRequest("POST", Program.AppUrl + "/api/scheduler", js.Serialize(sp), 4000);
 
                     if (!string.IsNullOrEmpty(raw))

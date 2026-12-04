@@ -4,11 +4,13 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.webkit.*
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.Toast
 import com.doanduy.duytai.core.FormatCatalog
 
 class WebSnifferActivity : Activity() {
@@ -42,7 +44,12 @@ class WebSnifferActivity : Activity() {
             setTextColor(Color.WHITE)
             setOnClickListener {
                 val u = urlBar.text.toString().trim()
-                webView.loadUrl(if (u.startsWith("http")) u else "https://$u")
+                val normalized = if (u.contains("://")) u else "https://$u"
+                if (isAllowedHttpUrl(normalized)) {
+                    webView.loadUrl(normalized)
+                } else {
+                    Toast.makeText(this@WebSnifferActivity, "Chỉ hỗ trợ liên kết http:// hoặc https://", Toast.LENGTH_SHORT).show()
+                }
             }
         }
         topBar.addView(urlBar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -52,9 +59,13 @@ class WebSnifferActivity : Activity() {
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                    val u = request?.url?.toString() ?: return false
+                    val u = request?.url?.toString() ?: return true
+                    if (!isAllowedHttpUrl(u)) return true
                     if (isInterceptableDownload(u)) {
                         returnCapturedUrl(u)
                         return true
@@ -68,7 +79,7 @@ class WebSnifferActivity : Activity() {
                 }
             }
             setDownloadListener { url, _, _, _, _ ->
-                if (!url.isNullOrBlank()) returnCapturedUrl(url)
+                if (!url.isNullOrBlank() && isAllowedHttpUrl(url)) returnCapturedUrl(url)
             }
         }
         root.addView(webView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -76,22 +87,41 @@ class WebSnifferActivity : Activity() {
         webView.loadUrl("https://ipsw.me/")
     }
 
+    override fun onDestroy() {
+        runCatching {
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.removeAllViews()
+            webView.destroy()
+        }
+        super.onDestroy()
+    }
+
+    private fun isAllowedHttpUrl(url: String): Boolean {
+        val scheme = runCatching { Uri.parse(url).scheme?.lowercase() }.getOrNull()
+        return scheme == "http" || scheme == "https"
+    }
+
     private fun isInterceptableDownload(url: String): Boolean {
         if (Regex("""^https?://(www\.)?ipsw\.me/download/[^/]+/[^/?#]+""", RegexOption.IGNORE_CASE).containsMatchIn(url)) {
             return true
         }
-        val clean = url.substringBefore('?').substringBefore('#')
-        val ext = clean.substringAfterLast('.', "")
+        val lastSeg = runCatching { Uri.parse(url).lastPathSegment }.getOrNull() ?: return false
+        val dot = lastSeg.lastIndexOf('.')
+        if (dot <= 0 || dot >= lastSeg.length - 1) return false
+        val ext = lastSeg.substring(dot + 1)
         return FormatCatalog.isDownloadableExtension(ext)
     }
 
     private fun returnCapturedUrl(url: String) {
         val cookie = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
         val ua = runCatching { webView.settings.userAgentString }.getOrNull()
+        val ref = runCatching { webView.url }.getOrNull()
         val data = Intent()
             .putExtra(RESULT_URL, url)
             .putExtra(RESULT_COOKIE, cookie ?: "")
             .putExtra(RESULT_USER_AGENT, ua ?: "")
+            .putExtra(RESULT_REFERER, ref ?: "")
         setResult(RESULT_OK, data)
         finish()
     }
@@ -100,5 +130,6 @@ class WebSnifferActivity : Activity() {
         const val RESULT_URL = "captured_url"
         const val RESULT_COOKIE = "captured_cookie"
         const val RESULT_USER_AGENT = "captured_user_agent"
+        const val RESULT_REFERER = "captured_referer"
     }
 }

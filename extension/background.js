@@ -3,11 +3,34 @@ const API_INTERCEPT = `${API_BASE}/api/intercept`;
 const API_JOBS = `${API_BASE}/api/jobs`;
 const API_HANDSHAKE = `${API_BASE}/api/auth/handshake`;
 const EXT_RE = /\.(3gp|7z|aac|ace|aif|aiff|apk|apks|xapk|aab|ipa|arj|asf|avi|bin|bz2|tbz2|cab|crx|xpi|csv|dat|db|sqlite|deb|dmg|doc|docx|dwg|dxf|epub|mobi|azw3|esd|wim|swm|exe|f4v|ffu|flac|flv|fw|gz|gzip|tgz|hex|uf2|img|ipsw|iso|jar|war|jpg|jpeg|png|gif|webp|svg|avif|ico|bmp|json|xml|yaml|yml|lzh|lha|lz|lzma|tlz|m2ts|mts|m3u8|mpd|m4a|m4b|m4p|m4r|m4v|mkv|mov|mp2|mp3|mp4|mpa|mpe|mpeg|mpg|msi|msix|msu|nupkg|whl|odt|ods|odp|oga|ogg|ogv|opus|ota|ova|ovf|pak|par2|pdf|pkg|plj|pps|ppt|pptx|psd|ai|qcow2|qt|r\d{2,3}|ra|ram|rar|rm|rmvb|rom|rpm|appimage|rtf|s7z|sea|sit|sitx|sql|srt|ass|vtt|stl|tar|tif|tiff|torrent|ts|tsv|txt|vhd|vhdx|vmdk|vdi|vob|wav|webm|wma|wmv|xls|xlsx|xps|xz|txz|z|zip|zst|\d{3})(?:$|[?#])/i;
+const LOOPBACK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
 const MENU_ID = 'duytai-download';
 const MENU_GRABBER_ID = 'duytai-grabber';
+const POLL_ALARM_NAME = 'duytai-poll-jobs';
+const ACTIVE_STATUSES = new Set(['downloading', 'resolving', 'probing', 'muxing']);
 const safeErr = () => { const _ = chrome.runtime.lastError; };
 
 let cachedApiToken = '';
+let checkJobsInFlight = false;
+let fastPollTimer = null;
+
+function isValidExternalHttpUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  if (!/^https?:\/\//i.test(url)) return false;
+  if (LOOPBACK_RE.test(url)) return false;
+  try {
+    const u = new URL(url);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch (_) {
+    return false;
+  }
+}
+
+function authHeaders(token, extra = {}) {
+  const headers = { 'X-Duytai-Extension': '1', ...extra };
+  if (token) headers['X-Duytai-Token'] = token;
+  return headers;
+}
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 3000) {
   const ac = new AbortController();
@@ -36,10 +59,13 @@ function queryNativeHost(payload) {
   });
 }
 
-async function getApiToken(forceRefresh = false) {
+async function getApiToken(forceRefresh = false, { allowWake = false } = {}) {
   if (cachedApiToken && !forceRefresh) return cachedApiToken;
   try {
-    const res = await fetchWithTimeout(API_HANDSHAKE, { method: 'POST' }, 1200);
+    const res = await fetchWithTimeout(API_HANDSHAKE, {
+      method: 'POST',
+      headers: { 'X-Duytai-Extension': '1' }
+    }, 1200);
     if (res.ok) {
       const data = await res.json();
       if (data && data.token) {
@@ -49,7 +75,7 @@ async function getApiToken(forceRefresh = false) {
     }
   } catch (_) {}
   try {
-    const resp = await queryNativeHost({ action: 'get-token' });
+    const resp = await queryNativeHost({ action: 'get-token', allowWake: Boolean(allowWake) });
     if (resp && resp.token) {
       cachedApiToken = String(resp.token).trim();
       return cachedApiToken;
@@ -57,7 +83,7 @@ async function getApiToken(forceRefresh = false) {
   } catch (_) {}
   return '';
 }
-getApiToken().catch(() => {});
+getApiToken(false, { allowWake: false }).catch(() => {});
 
 async function enabled() {
   const { autoCapture = true } = await chrome.storage.local.get('autoCapture');
@@ -84,9 +110,6 @@ async function buildHeaders(url, referrer, cookieStoreId) {
       headers.Referer = crossOriginNav ? `${refOrigin}/` : referrer;
       headers.Origin = refOrigin;
     }
-  } else if (targetParsed) {
-    headers.Referer = `${targetParsed.protocol}//${targetParsed.host}/`;
-    headers.Origin = targetParsed.origin;
   }
   try {
     const query = { url };
@@ -120,9 +143,8 @@ async function sendToDuytai(url, { referrer, fileName, source = 'Browser Extensi
   if (videoQuality) body.videoQuality = videoQuality;
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const token = await getApiToken(attempt > 0);
-    const reqHeaders = { 'Content-Type': 'application/json' };
-    if (token) reqHeaders['X-Duytai-Token'] = token;
+    const token = await getApiToken(attempt > 0, { allowWake: attempt > 0 });
+    const reqHeaders = authHeaders(token, { 'Content-Type': 'application/json' });
     try {
       const res = await fetchWithTimeout(endpoint, {
         method: 'POST',
@@ -135,11 +157,13 @@ async function sendToDuytai(url, { referrer, fileName, source = 'Browser Extensi
         continue;
       }
       if (res.status === 400 || res.status === 403) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || `HTTP ${res.status}`);
+        const errBody = await res.json().catch(() => ({}));
+        const err = new Error(errBody.error || `HTTP ${res.status}`);
+        err.fatal = true;
+        throw err;
       }
     } catch (err) {
-      if (err && /HTTP 40[03]/.test(err.message)) throw err;
+      if (err && err.fatal) throw err;
     }
   }
 
@@ -160,40 +184,78 @@ function notify(title, message) {
   } catch (_) {}
 }
 
-const completedJobNotifs = new Map();
 const notifiedJobIds = new Set();
 
+async function loadNotifiedJobIds() {
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const data = await chrome.storage.session.get('notifiedJobIds');
+      if (data && Array.isArray(data.notifiedJobIds)) {
+        for (const id of data.notifiedJobIds) notifiedJobIds.add(id);
+      }
+    }
+  } catch (_) {}
+}
+
+async function saveNotifiedJobIds() {
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      const arr = Array.from(notifiedJobIds).slice(-300);
+      await chrome.storage.session.set({ notifiedJobIds: arr });
+    }
+  } catch (_) {}
+}
+
 chrome.notifications.onClicked.addListener(async (notifId) => {
-  const jobId = completedJobNotifs.get(notifId);
-  if (jobId) {
-    try {
-      const token = await getApiToken().catch(() => '');
-      await fetch(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/open-folder`, {
-        method: 'POST',
-        headers: token ? { 'X-Duytai-Token': token } : {}
-      });
-    } catch (_) {}
-    try { chrome.notifications.clear(notifId, safeErr); } catch (_) {}
-    completedJobNotifs.delete(notifId);
+  if (typeof notifId === 'string' && notifId.startsWith('duytai-done-')) {
+    const jobId = notifId.slice('duytai-done-'.length);
+    if (jobId) {
+      try {
+        const token = await getApiToken(false, { allowWake: false }).catch(() => '');
+        await fetchWithTimeout(`${API_BASE}/api/jobs/${encodeURIComponent(jobId)}/open-folder`, {
+          method: 'POST',
+          headers: authHeaders(token)
+        }, 2500);
+      } catch (_) {}
+      try { chrome.notifications.clear(notifId, safeErr); } catch (_) {}
+    }
   }
 });
 
-async function checkCompletedJobs() {
+function scheduleFastPoll(delayMs = 3000) {
+  if (fastPollTimer) clearTimeout(fastPollTimer);
+  fastPollTimer = setTimeout(() => {
+    fastPollTimer = null;
+    checkCompletedJobs(false);
+  }, delayMs);
+}
+
+async function checkCompletedJobs(initialOnly = false) {
+  if (checkJobsInFlight) return;
+  checkJobsInFlight = true;
   try {
-    const token = await getApiToken().catch(() => '');
+    await loadNotifiedJobIds();
+    const token = await getApiToken(false, { allowWake: false }).catch(() => '');
     const res = await fetchWithTimeout(API_JOBS, {
-      headers: token ? { 'X-Duytai-Token': token } : {}
+      headers: authHeaders(token)
     }, 2000);
+    if (res.status === 401) {
+      cachedApiToken = '';
+      return;
+    }
     if (!res.ok) return;
     const data = await res.json();
     if (!data || !Array.isArray(data.jobs)) return;
 
+    let hasActive = false;
+    let changed = false;
     for (const job of data.jobs) {
+      if (ACTIVE_STATUSES.has(job.status)) hasActive = true;
       if (job.status === 'completed' && !notifiedJobIds.has(job.id)) {
         notifiedJobIds.add(job.id);
-        if (job.endTime && (Date.now() - job.endTime < 45000)) {
+        changed = true;
+        if (!initialOnly && job.endTime && (Date.now() - job.endTime < 45000)) {
           const notifId = `duytai-done-${job.id}`;
-          completedJobNotifs.set(notifId, job.id);
           chrome.notifications.create(notifId, {
             type: 'basic',
             iconUrl: chrome.runtime.getURL('icons/icon48.png'),
@@ -204,31 +266,37 @@ async function checkCompletedJobs() {
         }
       }
     }
-  } catch (_) {}
+    if (changed) await saveNotifiedJobIds();
+    if (hasActive) scheduleFastPoll(3000);
+  } catch (_) {
+  } finally {
+    checkJobsInFlight = false;
+  }
 }
 
-// Khởi tạo danh sách tệp đã tải trước đó để tránh bắn thông báo trùng lặp
-async function initCompletedJobs() {
+function ensurePollAlarm() {
   try {
-    const token = await getApiToken().catch(() => '');
-    const res = await fetchWithTimeout(API_JOBS, {
-      headers: token ? { 'X-Duytai-Token': token } : {}
-    }, 2000);
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data && Array.isArray(data.jobs)) {
-      for (const j of data.jobs) {
-        if (j.status === 'completed') notifiedJobIds.add(j.id);
-      }
+    if (chrome.alarms) {
+      chrome.alarms.create(POLL_ALARM_NAME, { periodInMinutes: 1 });
     }
   } catch (_) {}
 }
-initCompletedJobs();
-setInterval(checkCompletedJobs, 3000);
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === POLL_ALARM_NAME) {
+      checkCompletedJobs(false);
+    }
+  });
+}
+
+checkCompletedJobs(true);
+ensurePollAlarm();
 
 async function handoff(url, opts) {
   try {
     await sendToDuytai(url, opts);
+    scheduleFastPoll(2500);
     return { ok: true };
   } catch (e) {
     notify('Duytai 64-Bit', 'Không kết nối được Duytai (127.0.0.1:17890). Hãy mở ứng dụng Duytai.');
@@ -237,6 +305,7 @@ async function handoff(url, opts) {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
+  ensurePollAlarm();
   chrome.contextMenus.removeAll(() => {
     safeErr();
     chrome.contextMenus.create({
@@ -256,9 +325,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const cookieStoreId = tab && tab.cookieStoreId;
   if (info.menuItemId === MENU_ID) {
     const url = info.linkUrl || info.srcUrl || info.pageUrl;
-    if (url) handoff(url, { referrer: tab && tab.url, cookieStoreId, source: 'Menu chuột phải Trình duyệt' });
+    if (url && isValidExternalHttpUrl(url)) {
+      handoff(url, { referrer: tab && tab.url, cookieStoreId, source: 'Menu chuột phải Trình duyệt' });
+    }
   } else if (info.menuItemId === MENU_GRABBER_ID && tab && tab.url) {
-    await getApiToken().catch(() => '');
+    await getApiToken(false, { allowWake: true }).catch(() => '');
     chrome.tabs.create({ url: `${API_BASE}/?grab=${encodeURIComponent(tab.url)}` }, safeErr);
   }
 });
@@ -296,9 +367,20 @@ function consumeBypassFallback(url) {
   return true;
 }
 
+async function resolveDownloadCookieStoreId(item) {
+  if (!item || !item.incognito) return undefined;
+  try {
+    const stores = await chrome.cookies.getAllCookieStores();
+    const inc = stores.find(s => s.id && s.id !== '0');
+    return inc ? inc.id : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
 // Tier-2 Bắt link động / Meta-refresh: Pause ngay lập tức, chuyển sang Duytai rồi Cancel + Erase sạch khỏi lịch sử Chrome.
 chrome.downloads.onCreated.addListener(async item => {
-  if (!item || (item.state && item.state !== 'in_progress')) return;
+  if (!item || item.byExtensionId || (item.state && item.state !== 'in_progress')) return;
   if (item.startTime) {
     const startedMs = Date.parse(item.startTime);
     if (Number.isFinite(startedMs) && Math.abs(Date.now() - startedMs) > 12000) return;
@@ -307,16 +389,15 @@ chrome.downloads.onCreated.addListener(async item => {
   if (!(await enabled())) return;
   const origUrl = item.url || '';
   const url = item.finalUrl || origUrl;
-  if (!/^https?:/i.test(url)) return;
-  if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(url)) return;
-  if (consumeBypassFallback(url)) return;
+  if (!isValidExternalHttpUrl(url)) return;
+  if (consumeBypassFallback(url) || (origUrl && origUrl !== url && consumeBypassFallback(origUrl))) return;
   const isHtmlOnly = item.mime && /^(text\/html|application\/xhtml\+xml)$/i.test(item.mime) && !EXT_RE.test(url) && !EXT_RE.test(item.filename || '');
   if (isHtmlOnly) return;
 
   // Pause socket Chrome ngay lập tức để không tải song song tốn băng thông
   try { chrome.downloads.pause(item.id, safeErr); } catch (_) {}
 
-  if (isRecentlyHandled(url)) {
+  if (isRecentlyHandled(url) || (origUrl && origUrl !== url && isRecentlyHandled(origUrl))) {
     chrome.downloads.cancel(item.id, () => {
       safeErr();
       chrome.downloads.erase({ id: item.id }, safeErr);
@@ -338,9 +419,11 @@ chrome.downloads.onCreated.addListener(async item => {
 
   const fname = item.filename ? item.filename.split(/[\\/]/).pop() : '';
   const cleanFname = isGenericName(fname) ? '' : fname;
-  const r = await handoff(url, { referrer: effectiveReferrer, fileName: cleanFname, source: 'Tự động bắt link Trình duyệt' });
+  const cookieStoreId = await resolveDownloadCookieStoreId(item);
+  const r = await handoff(url, { referrer: effectiveReferrer, fileName: cleanFname, cookieStoreId, source: 'Tự động bắt link Trình duyệt' });
   if (r.ok) {
     markRecentlyHandled(url);
+    if (origUrl && origUrl !== url) markRecentlyHandled(origUrl);
     chrome.downloads.cancel(item.id, () => {
       safeErr();
       chrome.downloads.erase({ id: item.id }, safeErr);
@@ -352,10 +435,25 @@ chrome.downloads.onCreated.addListener(async item => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === 'get-token') {
-    getApiToken(!!msg.refresh).then(token => sendResponse({ token })).catch(() => sendResponse({ token: '' }));
+    const extPrefix = chrome.runtime.getURL('');
+    const isExtensionPage = Boolean(
+      sender &&
+      sender.id === chrome.runtime.id &&
+      !sender.tab &&
+      String(sender.url || '').startsWith(extPrefix)
+    );
+    if (!isExtensionPage) {
+      sendResponse({ token: '' });
+      return false;
+    }
+    getApiToken(!!msg.refresh, { allowWake: false }).then(token => sendResponse({ token })).catch(() => sendResponse({ token: '' }));
     return true;
   }
   if (msg && msg.type === 'download' && msg.url) {
+    if (!isValidExternalHttpUrl(msg.url)) {
+      sendResponse({ ok: false, error: 'URL không hợp lệ' });
+      return false;
+    }
     handoff(msg.url, {
       referrer: msg.referrer || (sender.tab && sender.tab.url),
       fileName: isGenericName(msg.fileName) ? '' : msg.fileName,
