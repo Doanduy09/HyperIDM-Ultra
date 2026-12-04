@@ -2813,11 +2813,11 @@
         const res = await apiFetch('/api/grabber', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: pageUrl, categories: cat ? [cat] : [] })
+          body: JSON.stringify({ url: pageUrl, filterCategory: cat || 'all', categories: cat ? [cat] : [] })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Quét thất bại');
-        const links = data.links || [];
+        const links = data.items || data.links || [];
         st.textContent = `✅ Tìm thấy ${links.length} liên kết khả tải.`;
         box.innerHTML = links.slice(0, 150).map(item => `
           <label style="display:flex;align-items:center;gap:6px;padding:3px 2px;font-size:11.5px;border-bottom:1px solid var(--border-soft);">

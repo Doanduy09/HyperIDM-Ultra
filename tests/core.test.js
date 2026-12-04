@@ -618,4 +618,136 @@ test('DownloadJob HLS RFC 8216 AES-128 + EXT-X-MAP fMP4 preserves plaintext init
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test('P1 hardening: cancel never permanent-deletes on Recycle Bin failure, pause flushes last journal, If-Range & 206 Content-Range validated, cross-origin Cookie/Auth stripped', async () => {
+  const dir = makeTempDir('duytai-p1-');
+
+  // 1) cancel() MUST NOT permanently delete files when moveToTrashFn fails
+  const protectedFile = path.join(dir, 'important.bin');
+  fs.writeFileSync(protectedFile, 'DO_NOT_WIPE', 'utf8');
+  const trashJob = new DownloadJob({
+    id: 'trash-safe-1',
+    url: 'https://93.184.216.34/important.bin',
+    saveDir: dir,
+    fileName: 'important.bin',
+    maxConnections: 2
+  });
+  trashJob.filePath = protectedFile;
+  await assert.rejects(
+    () => trashJob.cancel(true, { moveToTrashFn: async () => { throw new Error('Recycle Bin unavailable'); } }),
+    /Recycle Bin unavailable/
+  );
+  assert.equal(fs.existsSync(protectedFile), true, 'File must remain intact when Recycle Bin fails');
+
+  // 2) toJSON() marks segmentsSummarized when >64 segments, _tryLoadStateJournal sets _journalLoaded=true, and forced pause flush is never dropped
+  const journalJob = new DownloadJob({
+    id: 'journal-p1-1',
+    url: 'http://127.0.0.1:1/big.bin',
+    saveDir: dir,
+    fileName: 'big.bin',
+    maxConnections: 64
+  });
+  journalJob.filePath = path.join(dir, 'big.bin');
+  journalJob.stateFilePath = `${journalJob.filePath}.hyper.json`;
+  journalJob.totalBytes = 70 * 1024;
+  journalJob.acceptRanges = true;
+  journalJob.etag = '"etag-strong-1"';
+  journalJob.segments = Array.from({ length: 70 }, (_, i) => ({
+    id: i, start: i * 1024, current: i * 1024 + 512, committed: i * 1024 + 512, end: (i + 1) * 1024 - 1, status: 'pending'
+  }));
+  assert.equal(journalJob.toJSON().segmentsSummarized, true);
+  assert.equal(journalJob.toJSON().segments.length, 64);
+
+  fs.writeFileSync(journalJob.filePath, Buffer.alloc(journalJob.totalBytes));
+  journalJob.status = 'downloading';
+  const firstSave = journalJob._saveStateJournal(false);
+  journalJob.segments[0].current = 1024;
+  journalJob.segments[0].committed = 1024;
+  journalJob.status = 'paused';
+  await journalJob._saveStateJournal(true);
+  await firstSave;
+  const savedDisk = JSON.parse(fs.readFileSync(journalJob.stateFilePath, 'utf8'));
+  assert.equal(savedDisk.segments[0].current, 1024, 'Final pause journal flush must not be dropped while a save is in flight');
+
+  const reloadedJob = new DownloadJob({ id: 'journal-p1-1', url: 'http://127.0.0.1:1/big.bin', saveDir: dir, fileName: 'big.bin' });
+  reloadedJob.filePath = journalJob.filePath;
+  reloadedJob.stateFilePath = journalJob.stateFilePath;
+  reloadedJob.totalBytes = journalJob.totalBytes;
+  assert.equal(await reloadedJob._tryLoadStateJournal(), true);
+  assert.equal(reloadedJob._journalLoaded, true);
+  assert.equal(reloadedJob.etag, '"etag-strong-1"');
+
+  // 3) _buildRequestOptions attaches If-Range, and misaligned 206 Content-Range is rejected as fatal
+  reloadedJob.finalUrl = 'http://127.0.0.1:1/big.bin';
+  const built = reloadedJob._buildRequestOptions(reloadedJob.segments[1], '127.0.0.1', reloadedJob.segments[1].current);
+  assert.equal(built.reqOptions.headers['If-Range'], '"etag-strong-1"');
+  assert.equal(reloadedJob._validate206ContentRange('bytes 1536-2047/71680', 1536, 2047), true);
+  assert.equal(reloadedJob._validate206ContentRange('bytes 0-2047/71680', 1536, 2047), false);
+  assert.equal(reloadedJob._validate206ContentRange('bytes 1536-2047/99999', 1536, 2047), false);
+
+  // 4) Misaligned 206 server response aborts job instead of silently writing wrong bytes
+  const payload = makePayload(256 * 1024);
+  const badRangeSrv = http.createServer((req, res) => {
+    const r = req.headers['range'] || '';
+    if (r === 'bytes=0-0') {
+      res.writeHead(206, { 'Content-Length': 1, 'Content-Range': `bytes 0-0/${payload.length}`, 'ETag': '"bad-206"' });
+      return res.end(payload.subarray(0, 1));
+    }
+    // Deliberately return misaligned Content-Range starting at 0 for non-zero ranges
+    res.writeHead(206, { 'Content-Length': 1024, 'Content-Range': `bytes 0-1023/${payload.length}`, 'ETag': '"bad-206"' });
+    return res.end(payload.subarray(0, 1024));
+  });
+  await new Promise(r => badRangeSrv.listen(0, '127.0.0.1', r));
+  const badPort = badRangeSrv.address().port;
+
+  // 5) Cross-origin redirect (portA -> portB) strips Cookie & Authorization
+  let seenAtB = null;
+  const srvB = http.createServer((req, res) => {
+    seenAtB = { cookie: req.headers['cookie'], auth: req.headers['authorization'] };
+    res.writeHead(206, { 'Content-Length': 1, 'Content-Range': 'bytes 0-0/1024', 'ETag': '"b1"' });
+    res.end('X');
+  });
+  await new Promise(r => srvB.listen(0, '127.0.0.1', r));
+  const portB = srvB.address().port;
+
+  const srvA = http.createServer((req, res) => {
+    res.writeHead(302, {
+      'Location': `http://127.0.0.1:${portB}/target.bin`,
+      'Set-Cookie': 'originA_secret=leaked; Path=/'
+    });
+    res.end();
+  });
+  await new Promise(r => srvA.listen(0, '127.0.0.1', r));
+  const portA = srvA.address().port;
+
+  try {
+    const badJob = new DownloadJob({
+      url: `http://127.0.0.1:${badPort}/corrupt.bin`,
+      saveDir: dir,
+      fileName: 'corrupt.bin',
+      maxConnections: 2
+    });
+    const badTerm = waitForJobTerminal(badJob);
+    badJob.start();
+    const badSt = await badTerm;
+    assert.equal(badSt, 'error');
+    assert.match(badJob.error || '', /Content-Range/i);
+
+    const redirJob = new DownloadJob({
+      url: `http://127.0.0.1:${portA}/start.bin`,
+      saveDir: dir,
+      fileName: 'redir.bin',
+      headers: { Cookie: 'session=TOPSECRET', Authorization: 'Bearer SECRET_TOK' }
+    });
+    const meta = await redirJob._probeUrl(redirJob.url);
+    assert.equal(meta.finalUrl, `http://127.0.0.1:${portB}/target.bin`);
+    assert.equal(seenAtB.cookie, undefined, 'Cookie must be stripped on cross-origin redirect');
+    assert.equal(seenAtB.auth, undefined, 'Authorization must be stripped on cross-origin redirect');
+  } finally {
+    await new Promise(r => badRangeSrv.close(r));
+    await new Promise(r => srvA.close(r));
+    await new Promise(r => srvB.close(r));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
 // [/VERIFIED-GOLDEN]

@@ -417,6 +417,28 @@ const YT_PROBE_CACHE = new Map();
  * - 1MB Write Coalescing Ring Buffer per worker (64x larger than IDM's 16KB SChannel buffer)
  * - Dynamic In-Flight Boundary Shrink & Straggler Watchdog
  */
+function safeUrlOrigin(rawUrl) {
+  try {
+    return new URL(String(rawUrl || '')).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function stripCrossOriginSensitiveHeaders(headers, fromOrigin, toUrl) {
+  const out = { ...(headers || {}) };
+  const targetOrigin = safeUrlOrigin(toUrl);
+  if (fromOrigin && targetOrigin && fromOrigin !== targetOrigin) {
+    for (const k of Object.keys(out)) {
+      const low = k.toLowerCase();
+      if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization') {
+        delete out[k];
+      }
+    }
+  }
+  return out;
+}
+
 class DownloadJob extends EventEmitter {
   constructor(options) {
     super();
@@ -434,7 +456,8 @@ class DownloadJob extends EventEmitter {
     this._ipStats = new Map();
     this._completedSinceDecrease = 0;
     this.hedgeWins = 0;
-    this.headers = options.headers || {};
+    this.headers = { ...(options.headers || {}) };
+    this._headersOrigin = safeUrlOrigin(options.headersOrigin || options.url);
     this.videoQuality = normalizeVideoQuality(options.videoQuality); // best | 12k | 8k | 4k | 2k | 1080p | 720p | 480p | 360p | audio
     this.maxBytesLimit = options.maxBytesLimit || 0; // Optional cap for partial benchmark tests
     this.allowInsecureTls = Boolean(options.allowInsecureTls);
@@ -496,6 +519,7 @@ class DownloadJob extends EventEmitter {
     this._maxWorkerPendingWriteBytes = 8 * 1024 * 1024; // 8 MB per-worker write-queue cap
     this._savingState = false;
     this._stateSaveQueued = false;
+    this._activeSavePromise = null;
     this._journalLoaded = false;
     this._firstPendingIdx = 0;
   }
@@ -504,7 +528,8 @@ class DownloadJob extends EventEmitter {
     const progress = this.totalBytes > 0
       ? Math.min(100, Number(((this.downloadedBytes / this.totalBytes) * 100).toFixed(2)))
       : 0;
-    const displaySegs = this.segments.length > 64
+    const segmentsSummarized = this.segments.length > 64;
+    const displaySegs = segmentsSummarized
       ? summarizeSegments(this.segments, 64, 0)
       : this.segments;
     return {
@@ -523,6 +548,8 @@ class DownloadJob extends EventEmitter {
       maxConnections: this.maxConnections,
       videoQuality: this.videoQuality,
       acceptRanges: this.acceptRanges,
+      etag: this.etag,
+      lastModified: this.lastModified,
       expectedSha1: this.expectedSha1,
       cdnIps: this.cdnIps,
       serverHeader: this.serverHeader,
@@ -535,6 +562,7 @@ class DownloadJob extends EventEmitter {
       stealCount: this.stealCount,
       recycleCount: this.recycleCount,
       speedHistory: this.speedHistory.slice(-40),
+      segmentsSummarized,
       segments: displaySegs.map(s => ({
         id: s.id,
         start: s.start,
@@ -583,16 +611,18 @@ class DownloadJob extends EventEmitter {
       }
     }
 
-    if (Array.isArray(this.segments)) {
+    if (Array.isArray(this.segments) && this.segments.length > 0) {
       this._firstPendingIdx = 0;
       for (const seg of this.segments) {
         seg.retries = 0;
         seg.bytesInWindow = 0;
         if (typeof seg.committed !== 'number') seg.committed = seg.current;
+        seg.current = Math.max(seg.start, Math.min(seg.current, seg.committed));
         if (seg.current <= seg.end || seg.end < 0) {
           seg.status = 'pending';
         }
       }
+      this.downloadedBytes = this.segments.reduce((acc, s) => acc + Math.max(0, s.current - s.start), 0);
     }
     this.effectiveMaxConnections = Math.min(this.maxConnections, Math.max(1, this.effectiveMaxConnections || this.maxConnections));
     this._ytExpiredRetries = 0;
@@ -633,13 +663,27 @@ class DownloadJob extends EventEmitter {
       const cloud = await CloudResolver.resolve(this.finalUrl || this.url);
       if (cloud && cloud.url) {
         this.resolverType = cloud.type;
+        this.headers = stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, cloud.url);
         this.finalUrl = cloud.url;
+        this._headersOrigin = safeUrlOrigin(this.finalUrl);
       }
 
       this.status = 'probing';
       this.emit('update', this.toJSON());
 
-      if (!this.filePath || this.segments.length === 0) {
+      const hasExistingJournal = Boolean(
+        this.stateFilePath && (fs.existsSync(this.stateFilePath) || fs.existsSync(`${this.stateFilePath}.tmp`))
+      );
+      let needFreshProbe = !this.filePath || this.segments.length === 0;
+      if (!needFreshProbe && !this._journalLoaded && hasExistingJournal) {
+        const loadedFromDisk = await this._tryLoadStateJournal();
+        if (!loadedFromDisk) {
+          this.segments = [];
+          needFreshProbe = true;
+        }
+      }
+
+      if (needFreshProbe) {
         const preProbeUrl = this.finalUrl;
         const [meta] = await Promise.all([
           this._probeUrl(preProbeUrl),
@@ -676,8 +720,10 @@ class DownloadJob extends EventEmitter {
         }
         if (this._skipUniqueResolve && this.filePath) {
           RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
-        } else {
+        } else if (!this.filePath) {
           this.filePath = await this._resolveUniqueFilePath(path.join(this.saveDir, this.fileName));
+        } else {
+          RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
         }
         this.fileName = path.basename(this.filePath);
         this.stateFilePath = `${this.filePath}.hyper.json`;
@@ -685,11 +731,9 @@ class DownloadJob extends EventEmitter {
         const resumed = await this._tryLoadStateJournal();
         if (!resumed) {
           this._initializeSegments();
+          this._journalLoaded = true;
         }
       } else {
-        if (!this._journalLoaded && this.stateFilePath && fs.existsSync(this.stateFilePath)) {
-          await this._tryLoadStateJournal();
-        }
         await this._resolveCdnPool(this.finalUrl);
       }
 
@@ -768,16 +812,19 @@ class DownloadJob extends EventEmitter {
     return /^https?:\/\/(?:www\.|m\.|vt\.|vm\.)?(?:youtube\.com\/(?:watch|shorts|live)|youtu\.be\/|tiktok\.com\/.+|facebook\.com\/(?:watch|reel|[^/]+\/videos\/)|fb\.watch\/|vimeo\.com\/\d+|bilibili\.com\/video\/|dailymotion\.com\/video\/|twitch\.tv\/videos\/)/i.test(String(u || ''));
   }
 
-  _fetchBuffer(targetUrl, timeoutMs = 15000, redirectCount = 0) {
+  _fetchBuffer(targetUrl, timeoutMs = 15000, redirectCount = 0, reqHeaders = null) {
     if (redirectCount > 8) return Promise.reject(new Error('Too many redirects in HLS fetch'));
     const parsed = new URL(targetUrl);
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
+    const baseHeaders = reqHeaders
+      ? { ...reqHeaders }
+      : stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, targetUrl);
     const headers = {
       'User-Agent': this.userAgent,
       'Accept': '*/*',
       'Connection': 'keep-alive',
-      ...this.headers
+      ...baseHeaders
     };
     if (!headers.Referer && !headers.referer) {
       headers['Referer'] = `${parsed.protocol}//${parsed.host}/`;
@@ -794,7 +841,8 @@ class DownloadJob extends EventEmitter {
         if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
           res.resume();
           const nextUrl = new URL(res.headers.location, targetUrl).toString();
-          return this._fetchBuffer(nextUrl, timeoutMs, redirectCount + 1).then(resolve).catch(reject);
+          const nextHeaders = stripCrossOriginSensitiveHeaders(baseHeaders, safeUrlOrigin(targetUrl), nextUrl);
+          return this._fetchBuffer(nextUrl, timeoutMs, redirectCount + 1, nextHeaders).then(resolve).catch(reject);
         }
         if (code < 200 || code >= 300) {
           res.resume();
@@ -1433,7 +1481,7 @@ class DownloadJob extends EventEmitter {
     }
 
     await this._abortAllWorkers();
-    await this._saveStateJournal();
+    await this._saveStateJournal(true);
     await this._cleanupHandles();
     this.emit('update', this.toJSON());
   }
@@ -1477,6 +1525,8 @@ class DownloadJob extends EventEmitter {
     this.recycleCount = 0;
     this.hedgeWins = 0;
     this.segments = [];
+    this._journalLoaded = false;
+    this._headersOrigin = safeUrlOrigin(this.url);
     this.activeWorkers.clear();
     this._badIps.clear();
     this._ipStats.clear();
@@ -1524,9 +1574,15 @@ class DownloadJob extends EventEmitter {
 
       if (filesToRemove.length > 0) {
         if (options && typeof options.moveToTrashFn === 'function') {
-          await options.moveToTrashFn(filesToRemove).catch(async () => {
-            for (const p of filesToRemove) await fsp.unlink(p).catch(() => {});
-          });
+          try {
+            await options.moveToTrashFn(filesToRemove);
+          } catch (trashErr) {
+            if (options.allowPermanentFallback === true) {
+              for (const p of filesToRemove) await fsp.unlink(p).catch(() => {});
+            } else {
+              throw trashErr;
+            }
+          }
         } else {
           for (const p of filesToRemove) {
             await fsp.unlink(p).catch(() => {});
@@ -1544,18 +1600,21 @@ class DownloadJob extends EventEmitter {
     this.emit('update', this.toJSON());
   }
 
-  async _probeUrl(targetUrl, redirectCount = 0) {
+  async _probeUrl(targetUrl, redirectCount = 0, reqHeaders = null) {
     if (redirectCount > 10) throw new Error('Too many redirects');
     const parsed = new URL(targetUrl);
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
 
+    const activeHeaders = reqHeaders
+      ? { ...reqHeaders }
+      : stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, targetUrl);
     const probeHeaders = {
       'User-Agent': this.userAgent,
       'Accept': '*/*',
       'Range': 'bytes=0-0',
       'Connection': 'keep-alive',
-      ...this.headers
+      ...activeHeaders
     };
     if (!probeHeaders.Referer && !probeHeaders.referer) {
       try { const p = new URL(targetUrl); probeHeaders['Referer'] = `${p.protocol}//${p.host}/`; } catch (_) {}
@@ -1576,13 +1635,16 @@ class DownloadJob extends EventEmitter {
         if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
           res.resume();
           const nextUrl = new URL(res.headers.location, targetUrl).toString();
+          const curOrigin = safeUrlOrigin(targetUrl);
+          const nextOrigin = safeUrlOrigin(nextUrl);
+          const nextHeaders = stripCrossOriginSensitiveHeaders(activeHeaders, curOrigin, nextUrl);
           const setCookie = res.headers['set-cookie'];
-          if (setCookie && Array.isArray(setCookie)) {
+          if (curOrigin && curOrigin === nextOrigin && setCookie && Array.isArray(setCookie)) {
             const newCookies = setCookie.map(c => c.split(';')[0]).join('; ');
-            this.headers = this.headers || {};
-            this.headers.Cookie = this.headers.Cookie ? `${this.headers.Cookie}; ${newCookies}` : newCookies;
+            const prevKey = Object.keys(nextHeaders).find(k => k.toLowerCase() === 'cookie') || 'Cookie';
+            nextHeaders[prevKey] = nextHeaders[prevKey] ? `${nextHeaders[prevKey]}; ${newCookies}` : newCookies;
           }
-          this._probeUrl(nextUrl, redirectCount + 1).then(resolve).catch(reject);
+          this._probeUrl(nextUrl, redirectCount + 1, nextHeaders).then(resolve).catch(reject);
           return;
         }
 
@@ -1640,16 +1702,21 @@ class DownloadJob extends EventEmitter {
             }
 
             if (nextTargetUrl) {
+              const curOrigin = safeUrlOrigin(targetUrl);
+              const nextOrigin = safeUrlOrigin(nextTargetUrl);
+              const nextHeaders = stripCrossOriginSensitiveHeaders(activeHeaders, curOrigin, nextTargetUrl);
               const setCookie = res.headers['set-cookie'];
-              if (setCookie && Array.isArray(setCookie)) {
+              if (curOrigin && curOrigin === nextOrigin && setCookie && Array.isArray(setCookie)) {
                 const newCookies = setCookie.map(c => c.split(';')[0]).join('; ');
-                this.headers = this.headers || {};
-                this.headers.Cookie = this.headers.Cookie ? `${this.headers.Cookie}; ${newCookies}` : newCookies;
+                const prevKey = Object.keys(nextHeaders).find(k => k.toLowerCase() === 'cookie') || 'Cookie';
+                nextHeaders[prevKey] = nextHeaders[prevKey] ? `${nextHeaders[prevKey]}; ${newCookies}` : newCookies;
               }
-              this._probeUrl(nextTargetUrl, redirectCount + 1).then(resolve).catch(reject);
+              this._probeUrl(nextTargetUrl, redirectCount + 1, nextHeaders).then(resolve).catch(reject);
               return;
             }
 
+            this.headers = activeHeaders;
+            this._headersOrigin = safeUrlOrigin(targetUrl);
             resolve({
               finalUrl: targetUrl,
               totalBytes: 0,
@@ -1701,6 +1768,8 @@ class DownloadJob extends EventEmitter {
           try { req.destroy(); } catch {}
         }
 
+        this.headers = activeHeaders;
+        this._headersOrigin = safeUrlOrigin(targetUrl);
         resolve({
           finalUrl: targetUrl,
           totalBytes: Number.isFinite(totalBytes) ? totalBytes : 0,
@@ -2048,15 +2117,31 @@ class DownloadJob extends EventEmitter {
     return newSeg;
   }
 
+  _validate206ContentRange(contentRangeHeader, expectedStart, expectedEnd) {
+    const raw = String(contentRangeHeader || '').trim();
+    const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(raw);
+    if (!m) return false;
+    const actualStart = parseInt(m[1], 10);
+    const actualEnd = parseInt(m[2], 10);
+    if (!Number.isFinite(actualStart) || !Number.isFinite(actualEnd)) return false;
+    if (actualStart !== expectedStart || actualEnd < actualStart) return false;
+    if (m[3] !== '*' && this.totalBytes > 0) {
+      const reportedTotal = parseInt(m[3], 10);
+      if (reportedTotal !== this.totalBytes) return false;
+    }
+    return true;
+  }
+
   _buildRequestOptions(seg, targetIp, rangeStart) {
     const parsed = new URL(this.finalUrl);
     const isHttps = parsed.protocol === 'https:';
+    const safeHeaders = stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, this.finalUrl);
     const headers = {
       'User-Agent': this.userAgent,
       'Accept': '*/*',
       'Host': parsed.host,
       'Connection': 'keep-alive',
-      ...this.headers
+      ...safeHeaders
     };
     if (!headers.Referer && !headers.referer) {
       try { headers['Referer'] = `${parsed.protocol}//${parsed.host}/`; } catch (_) {}
@@ -2066,6 +2151,12 @@ class DownloadJob extends EventEmitter {
     }
     if (this.acceptRanges && seg.end >= rangeStart) {
       headers['Range'] = `bytes=${rangeStart}-${seg.end}`;
+      const strongEtag = this.etag && !/^W\//i.test(String(this.etag).trim()) ? String(this.etag).trim() : '';
+      if (strongEtag) {
+        headers['If-Range'] = strongEtag;
+      } else if (this.lastModified) {
+        headers['If-Range'] = String(this.lastModified).trim();
+      }
     }
     return {
       isHttps,
@@ -2317,7 +2408,8 @@ class DownloadJob extends EventEmitter {
     const targetIp = this._pickHealthyIp(seg) || parsed.hostname;
     seg.ip = targetIp;
 
-    const { transport, reqOptions } = this._buildRequestOptions(seg, targetIp, seg.current);
+    const expectedStart = seg.current;
+    const { transport, reqOptions } = this._buildRequestOptions(seg, targetIp, expectedStart);
     let workerEntry = null;
     let settledEarly = false;
 
@@ -2355,13 +2447,29 @@ class DownloadJob extends EventEmitter {
             workerEntry = this._consumeSegmentStream(seg, req, res);
           } else {
             try { res.destroy(); } catch {}
-        try { req.destroy(); } catch {}
+            try { req.destroy(); } catch {}
           }
           return;
         }
         try { res.destroy(); } catch {}
         try { req.destroy(); } catch {}
         const rangeErr = new Error('Server returned HTTP 200 instead of 206 Partial Content');
+        rangeErr.fatalRangeError = true;
+        failEarly(rangeErr);
+        return;
+      }
+      if (sentRange && code === 206 && !this._validate206ContentRange(res.headers['content-range'], expectedStart, seg.end)) {
+        try { res.destroy(); } catch {}
+        try { req.destroy(); } catch {}
+        const rangeErr = new Error(`Invalid Content-Range in HTTP 206 response (${res.headers['content-range'] || 'missing'}) for expected start ${expectedStart}`);
+        rangeErr.fatalRangeError = true;
+        failEarly(rangeErr);
+        return;
+      }
+      if (sentRange && code >= 200 && code < 300 && code !== 206) {
+        try { res.destroy(); } catch {}
+        try { req.destroy(); } catch {}
+        const rangeErr = new Error(`Unexpected HTTP ${code} for ranged request`);
         rangeErr.fatalRangeError = true;
         failEarly(rangeErr);
         return;
@@ -2440,7 +2548,7 @@ class DownloadJob extends EventEmitter {
 
     const req = transport.request(reqOptions, (res) => {
       const code = res.statusCode || 0;
-      if ((reqOptions.headers['Range'] && code !== 206) ||
+      if ((reqOptions.headers['Range'] && (code !== 206 || !this._validate206ContentRange(res.headers['content-range'], expectedStart, seg.end))) ||
           code < 200 || code >= 300 || this.status !== 'downloading' || seg.status !== 'downloading') {
         return stopHedge(res);
       }
@@ -2907,58 +3015,69 @@ class DownloadJob extends EventEmitter {
     }
   }
 
-  async _saveStateJournal() {
+  async _saveStateJournal(force = false) {
     if (!this.stateFilePath || this.status === 'completed' || this.status === 'canceled') return;
     if (this._savingState) {
       this._stateSaveQueued = true;
-      return;
+      if (!force) return;
+      while (this._activeSavePromise) {
+        await this._activeSavePromise.catch(() => {});
+      }
+      if (!this.stateFilePath || this.status === 'completed' || this.status === 'canceled') return;
     }
     this._savingState = true;
-    try {
-      const payload = {
-        id: this.id,
-        url: this.url,
-        finalUrl: this.finalUrl,
-        fileName: this.fileName,
-        filePath: this.filePath,
-        totalBytes: this.totalBytes,
-        downloadedBytes: this.downloadedBytes,
-        acceptRanges: this.acceptRanges,
-        etag: this.etag,
-        lastModified: this.lastModified,
-        maxConnections: this.maxConnections,
-        elapsedMs: this.elapsedMs,
-        segments: this.segments.map(s => {
-          const safeCur = typeof s.committed === 'number'
-            ? Math.max(s.start, Math.min(s.current, s.committed))
-            : s.current;
-          const clampedCur = s.end >= s.start ? Math.min(safeCur, s.end + 1) : safeCur;
-          return {
-            id: s.id,
-            start: s.start,
-            current: clampedCur,
-            end: s.end,
-            status: clampedCur > s.end && s.end >= 0 ? 'completed' : 'pending'
-          };
-        })
-      };
-      const jsonStr = this.segments.length > 128 ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
-      const tmpPath = `${this.stateFilePath}.tmp`;
+    this._stateSaveQueued = false;
+    const saveTask = (async () => {
       try {
-        await fsp.writeFile(tmpPath, jsonStr, 'utf8');
-        await fsp.rename(tmpPath, this.stateFilePath);
-      } catch {
-        await fsp.writeFile(this.stateFilePath, jsonStr, 'utf8').catch(() => {});
+        const payload = {
+          id: this.id,
+          url: this.url,
+          finalUrl: this.finalUrl,
+          fileName: this.fileName,
+          filePath: this.filePath,
+          totalBytes: this.totalBytes,
+          downloadedBytes: this.downloadedBytes,
+          acceptRanges: this.acceptRanges,
+          etag: this.etag,
+          lastModified: this.lastModified,
+          maxConnections: this.maxConnections,
+          elapsedMs: this.elapsedMs,
+          segments: this.segments.map(s => {
+            const safeCur = typeof s.committed === 'number'
+              ? Math.max(s.start, Math.min(s.current, s.committed))
+              : s.current;
+            const clampedCur = s.end >= s.start ? Math.min(safeCur, s.end + 1) : safeCur;
+            return {
+              id: s.id,
+              start: s.start,
+              current: clampedCur,
+              committed: clampedCur,
+              end: s.end,
+              status: clampedCur > s.end && s.end >= 0 ? 'completed' : 'pending'
+            };
+          })
+        };
+        const jsonStr = this.segments.length > 128 ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
+        const tmpPath = `${this.stateFilePath}.tmp`;
+        try {
+          await fsp.writeFile(tmpPath, jsonStr, 'utf8');
+          await fsp.rename(tmpPath, this.stateFilePath);
+        } catch {
+          await fsp.writeFile(this.stateFilePath, jsonStr, 'utf8').catch(() => {});
+        }
+      } finally {
+        this._savingState = false;
+        this._activeSavePromise = null;
       }
-    } finally {
-      this._savingState = false;
-      if (this._stateSaveQueued && this.status === 'downloading') {
+      if (this._stateSaveQueued && (this.status === 'downloading' || this.status === 'paused')) {
         this._stateSaveQueued = false;
-        this._saveStateJournal().catch(() => {});
+        await this._saveStateJournal(false).catch(() => {});
       } else {
         this._stateSaveQueued = false;
       }
-    }
+    })();
+    this._activeSavePromise = saveTask;
+    await saveTask;
   }
 
   async _tryLoadStateJournal() {
@@ -2971,9 +3090,15 @@ class DownloadJob extends EventEmitter {
     try {
       const raw = await fsp.readFile(targetPath, 'utf8');
       const data = JSON.parse(raw);
-      if (data.totalBytes !== this.totalBytes || !Array.isArray(data.segments)) return false;
+      if (!Array.isArray(data.segments) || data.segments.length === 0) return false;
+      if (this.totalBytes > 0 && data.totalBytes !== this.totalBytes) return false;
+      if (this.totalBytes <= 0 && data.totalBytes > 0) this.totalBytes = data.totalBytes;
       if (this.etag && data.etag && data.etag !== this.etag) return false;
       if (this.lastModified && data.lastModified && data.lastModified !== this.lastModified) return false;
+
+      if (!this.etag && data.etag) this.etag = data.etag;
+      if (!this.lastModified && data.lastModified) this.lastModified = data.lastModified;
+      if (typeof data.acceptRanges === 'boolean') this.acceptRanges = data.acceptRanges;
 
       this.segments = data.segments.map(s => {
         const resumeCur = typeof s.committed === 'number'
@@ -2993,6 +3118,7 @@ class DownloadJob extends EventEmitter {
         };
       });
       this.downloadedBytes = this.segments.reduce((acc, s) => acc + Math.max(0, s.current - s.start), 0);
+      this._journalLoaded = true;
       return true;
     } catch {
       return false;

@@ -683,6 +683,21 @@ async function assertSafeRemoteUrl(rawUrl) {
   return parsed;
 }
 
+function stripCrossOriginHeaders(headers, fromUrl, toUrl) {
+  const out = { ...(headers || {}) };
+  try {
+    const a = new URL(String(fromUrl)).origin.toLowerCase();
+    const b = new URL(String(toUrl)).origin.toLowerCase();
+    if (a !== b) {
+      for (const k of Object.keys(out)) {
+        const low = k.toLowerCase();
+        if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization') delete out[k];
+      }
+    }
+  } catch {}
+  return out;
+}
+
 async function fetchRangeBuffer(url, startByte, endByte, headers = {}, timeoutMs = 10000, redirects = 0) {
   if (redirects > 6) throw new Error('Too many redirects');
   const parsed = await assertSafeRemoteUrl(url);
@@ -706,7 +721,8 @@ async function fetchRangeBuffer(url, startByte, endByte, headers = {}, timeoutMs
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         const nextUrl = new URL(res.headers.location, parsed).href;
-        fetchRangeBuffer(nextUrl, startByte, endByte, headers, timeoutMs, redirects + 1)
+        const nextHeaders = stripCrossOriginHeaders(headers, parsed.href, nextUrl);
+        fetchRangeBuffer(nextUrl, startByte, endByte, nextHeaders, timeoutMs, redirects + 1)
           .then(v => finish(resolve, v), e => finish(reject, e));
         return;
       }
@@ -857,7 +873,8 @@ async function fetchHtmlPage(url, headers = {}, timeoutMs = 12000, redirects = 0
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
         const nextUrl = new URL(res.headers.location, parsed).href;
-        fetchHtmlPage(nextUrl, headers, timeoutMs, redirects + 1)
+        const nextHeaders = stripCrossOriginHeaders(headers, parsed.href, nextUrl);
+        fetchHtmlPage(nextUrl, nextHeaders, timeoutMs, redirects + 1)
           .then(v => finish(resolve, v), e => finish(reject, e));
         return;
       }
@@ -899,7 +916,7 @@ async function fetchHtmlPage(url, headers = {}, timeoutMs = 12000, redirects = 0
   });
 }
 
-async function grabSiteLinks(pageUrl, { filterCategory = 'all', headers = {} } = {}) {
+async function grabSiteLinks(pageUrl, { filterCategory = 'all', categories = null, headers = {} } = {}) {
   if (!/^https?:\/\//i.test(pageUrl || '')) throw new Error('URL trang web không hợp lệ');
   const page = await fetchHtmlPage(pageUrl, headers);
   const html = page.html || '';
@@ -961,15 +978,22 @@ async function grabSiteLinks(pageUrl, { filterCategory = 'all', headers = {} } =
   const rank = { Firmware_ISO: 1, Compressed: 2, Programs: 3, Video: 4, Music: 5, Documents: 6, Images: 7, General: 8 };
   items.sort((a, b) => (rank[a.category] || 9) - (rank[b.category] || 9));
 
-  if (filterCategory && filterCategory !== 'all') {
+  if (Array.isArray(categories) && categories.length > 0) {
+    const allowedCats = new Set(categories.map(c => String(c || '').trim().toLowerCase()).filter(c => c && c !== 'all'));
+    if (allowedCats.size > 0) {
+      items = items.filter(it => allowedCats.has(it.category.toLowerCase()));
+    }
+  } else if (filterCategory && filterCategory !== 'all') {
     items = items.filter(it => it.category.toLowerCase() === filterCategory.toLowerCase());
   }
 
+  const sliced = items.slice(0, 400);
   return {
     pageUrl: baseUrl,
     pageTitle,
     totalFound: items.length,
-    items: items.slice(0, 400)
+    items: sliced,
+    links: sliced
   };
 }
 

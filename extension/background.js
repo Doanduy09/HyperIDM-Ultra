@@ -70,21 +70,33 @@ async function buildHeaders(url, referrer, cookieStoreId) {
     'Accept': '*/*',
     'Accept-Language': navigator.language || 'vi,en-US;q=0.9,en;q=0.8'
   };
+  let targetParsed = null;
+  try { targetParsed = new URL(url); } catch (_) {}
+  let refOrigin = '';
   if (referrer) {
     headers.Referer = referrer;
-    try { headers.Origin = new URL(referrer).origin; } catch (_) {}
-  } else {
     try {
-      const p = new URL(url);
-      headers.Referer = `${p.protocol}//${p.host}/`;
-      headers.Origin = `${p.protocol}//${p.host}`;
+      refOrigin = new URL(referrer).origin;
+      headers.Origin = refOrigin;
     } catch (_) {}
+  } else if (targetParsed) {
+    headers.Referer = `${targetParsed.protocol}//${targetParsed.host}/`;
+    headers.Origin = targetParsed.origin;
   }
+  const crossOriginNav = Boolean(targetParsed && refOrigin && refOrigin !== targetParsed.origin);
   try {
     const query = { url };
     if (cookieStoreId) query.storeId = cookieStoreId;
     const cookies = await chrome.cookies.getAll(query);
-    if (cookies && cookies.length) headers.Cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+    if (cookies && cookies.length) {
+      const isHttps = targetParsed && targetParsed.protocol === 'https:';
+      const scoped = cookies.filter(c => {
+        if (c.secure && !isHttps) return false;
+        if (crossOriginNav && String(c.sameSite || '').toLowerCase() === 'strict') return false;
+        return true;
+      });
+      if (scoped.length) headers.Cookie = scoped.map(c => `${c.name}=${c.value}`).join('; ');
+    }
   } catch (_) {}
   return headers;
 }
@@ -97,7 +109,9 @@ function isGenericName(name) {
 async function sendToDuytai(url, { referrer, fileName, source = 'Browser Extension', direct = false, cookieStoreId, videoQuality = '' } = {}) {
   const headers = await buildHeaders(url, referrer, cookieStoreId);
   const endpoint = direct ? API_JOBS : API_INTERCEPT;
-  const body = { url, maxConnections: 64, headers, source };
+  let headersOrigin = '';
+  try { headersOrigin = new URL(url).origin; } catch (_) {}
+  const body = { url, maxConnections: 64, headers, headersOrigin, source };
   if (fileName && !isGenericName(fileName)) body.fileName = fileName;
   if (videoQuality) body.videoQuality = videoQuality;
 
@@ -287,7 +301,8 @@ chrome.downloads.onCreated.addListener(async item => {
   }
   if (item.totalBytes > 0 && item.bytesReceived >= item.totalBytes) return;
   if (!(await enabled())) return;
-  const url = item.finalUrl || item.url;
+  const origUrl = item.url || '';
+  const url = item.finalUrl || origUrl;
   if (!/^https?:/i.test(url)) return;
   if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(url)) return;
   if (consumeBypassFallback(url)) return;
@@ -305,9 +320,16 @@ chrome.downloads.onCreated.addListener(async item => {
     return;
   }
 
+  let effectiveReferrer = item.referrer || '';
+  try {
+    if (origUrl && item.finalUrl && new URL(origUrl).origin !== new URL(item.finalUrl).origin) {
+      effectiveReferrer = origUrl;
+    }
+  } catch (_) {}
+
   const fname = item.filename ? item.filename.split(/[\\/]/).pop() : '';
   const cleanFname = isGenericName(fname) ? '' : fname;
-  const r = await handoff(url, { referrer: item.referrer, fileName: cleanFname, source: 'Tự động bắt link Trình duyệt' });
+  const r = await handoff(url, { referrer: effectiveReferrer, fileName: cleanFname, source: 'Tự động bắt link Trình duyệt' });
   if (r.ok) {
     markRecentlyHandled(url);
     chrome.downloads.cancel(item.id, () => {

@@ -91,14 +91,33 @@ async function resolveFreshUrlForJob(targetJob) {
   return null;
 }
 
+function safeUrlOrigin(rawUrl) {
+  try { return new URL(String(rawUrl || '')).origin.toLowerCase(); } catch { return ''; }
+}
+
+function stripCrossOriginSensitiveHeaders(headers, fromUrl, toUrl) {
+  const out = { ...(headers || {}) };
+  const fromOrig = safeUrlOrigin(fromUrl);
+  const toOrig = safeUrlOrigin(toUrl);
+  if (fromOrig && toOrig && fromOrig !== toOrig) {
+    for (const k of Object.keys(out)) {
+      const low = k.toLowerCase();
+      if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization') delete out[k];
+    }
+  }
+  return out;
+}
+
 function createAndRegisterJob(opts, startImmediately = true) {
   let fileName = sanitizeOptionalFileName(opts.fileName || '');
   if (isGenericFileName(fileName)) fileName = '';
-  let targetUrl = opts.url.trim();
+  const origUrl = opts.url.trim();
+  let targetUrl = origUrl;
   const syncCloud = CloudResolver.resolveSync(targetUrl);
   if (syncCloud && syncCloud.url) {
     targetUrl = syncCloud.url;
   }
+  const safeHeaders = stripCrossOriginSensitiveHeaders(opts.headers || {}, opts.headersOrigin || origUrl, targetUrl);
   const autoCategory = opts.autoCategory !== false && !opts.saveDir;
   const saveDir = opts.saveDir
     ? validateSaveDir(opts.saveDir, DEFAULT_SAVE_DIR)
@@ -112,7 +131,8 @@ function createAndRegisterJob(opts, startImmediately = true) {
     saveDir,
     fileName,
     maxConnections: opts.maxConnections || 64,
-    headers: opts.headers || {},
+    headers: safeHeaders,
+    headersOrigin: safeUrlOrigin(targetUrl),
     videoQuality: opts.videoQuality || 'best',
     allowInsecureTls: Boolean(opts.allowInsecureTls)
   });
@@ -170,15 +190,47 @@ async function moveFilesToRecycleBin(filePaths) {
   if (existing.length === 0) return;
 
   if (process.platform === 'win32') {
-    await new Promise((resolve) => {
-      const psScript = "Add-Type -AssemblyName Microsoft.VisualBasic; foreach ($p in $args) { if (Test-Path -LiteralPath $p) { try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') } catch { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } } }";
-      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript, '--', ...existing], { windowsHide: true });
-      const timer = setTimeout(() => { try { child.kill(); } catch {} resolve(); }, 10000);
-      child.on('close', () => { clearTimeout(timer); resolve(); });
-      child.on('error', () => { clearTimeout(timer); resolve(); });
+    const psScript = [
+      'Add-Type -AssemblyName Microsoft.VisualBasic',
+      '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+      '$raw = [Console]::In.ReadToEnd()',
+      'if (-not $raw) { exit 0 }',
+      '$paths = ConvertFrom-Json -InputObject $raw',
+      'if ($paths -is [string]) { $paths = @($paths) }',
+      '$failed = 0',
+      'foreach ($p in $paths) {',
+      '  if ($p -and (Test-Path -LiteralPath $p)) {',
+      "    try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') } catch { $failed++ }",
+      '  }',
+      '}',
+      'if ($failed -gt 0) { exit 2 }'
+    ].join('; ');
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    const exitCode = await new Promise((resolve) => {
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+        { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] }
+      );
+      let settled = false;
+      const done = (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(code);
+      };
+      const timer = setTimeout(() => { try { child.kill(); } catch {} done(-1); }, 10000);
+      child.on('close', (code) => done(typeof code === 'number' ? code : -1));
+      child.on('error', () => done(-1));
+      try {
+        child.stdin.end(JSON.stringify(existing), 'utf8');
+      } catch {
+        try { child.stdin.destroy(); } catch {}
+      }
     });
-    for (const p of existing) {
-      if (fs.existsSync(p)) await fsp.unlink(p).catch(() => {});
+    const remaining = existing.filter(p => fs.existsSync(p));
+    if (exitCode !== 0 || remaining.length > 0) {
+      throw new Error(`Không thể chuyển ${remaining.length || existing.length} tệp vào Thùng rác (tệp được giữ nguyên trên ổ đĩa)`);
     }
     return;
   }
@@ -186,12 +238,19 @@ async function moveFilesToRecycleBin(filePaths) {
   const trashDir = process.platform === 'darwin'
     ? path.join(os.homedir(), '.Trash')
     : path.join(os.homedir(), '.local', 'share', 'Trash', 'files');
-  await fsp.mkdir(trashDir, { recursive: true }).catch(() => {});
+  await fsp.mkdir(trashDir, { recursive: true });
   for (const p of existing) {
     const dest = path.join(trashDir, `${Date.now()}_${path.basename(p)}`);
-    await fsp.rename(p, dest).catch(async () => {
-      await fsp.unlink(p).catch(() => {});
-    });
+    try {
+      await fsp.rename(p, dest);
+    } catch (err) {
+      if (err && err.code === 'EXDEV') {
+        await fsp.copyFile(p, dest);
+        await fsp.unlink(p);
+      } else {
+        throw new Error(`Không thể chuyển tệp vào Thùng rác: ${err.message}`);
+      }
+    }
   }
 }
 
@@ -251,11 +310,15 @@ async function loadHistory() {
           job.totalBytes = item.totalBytes || 0;
           job.downloadedBytes = item.downloadedBytes || 0;
           job.acceptRanges = Boolean(item.acceptRanges);
+          job.etag = item.etag || '';
+          job.lastModified = item.lastModified || '';
           job.peakSpeedBps = item.peakSpeedBps || 0;
           job.elapsedMs = item.elapsedMs || 0;
           job.stealCount = item.stealCount || 0;
           job.recycleCount = item.recycleCount || 0;
-          job.segments = Array.isArray(item.segments) ? item.segments : [];
+          const hasDiskJournal = Boolean(job.stateFilePath && (fs.existsSync(job.stateFilePath) || fs.existsSync(`${job.stateFilePath}.tmp`)));
+          job.segments = (!item.segmentsSummarized && !hasDiskJournal && Array.isArray(item.segments)) ? item.segments : [];
+          job._journalLoaded = false;
           attachJobEvents(job);
           idmFeatures.attachIdmFeatures(job, {
             baseDir: DEFAULT_SAVE_DIR,
@@ -437,7 +500,8 @@ async function syncExistingDownloads() {
 function serializeJobsForHistory() {
   return Array.from(jobs.values()).map((j) => {
     const dto = j.toJSON();
-    if (dto.status === 'completed' && Array.isArray(dto.segments) && dto.segments.length > 0) {
+    const hasDiskJournal = Boolean(j.stateFilePath && (fs.existsSync(j.stateFilePath) || fs.existsSync(`${j.stateFilePath}.tmp`)));
+    if ((dto.status === 'completed' || dto.segmentsSummarized || hasDiskJournal) && Array.isArray(dto.segments) && dto.segments.length > 0) {
       dto.segments = [];
     }
     return dto;
@@ -877,11 +941,14 @@ const server = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       await idmFeatures.assertSafeRemoteUrl(body.url);
+      const categories = Array.isArray(body.categories) ? body.categories.filter(Boolean) : null;
+      const filterCategory = body.filterCategory || (categories && categories.length === 1 ? categories[0] : 'all');
       const result = await idmFeatures.grabSiteLinks(body.url, {
-        filterCategory: body.filterCategory || 'all',
+        filterCategory,
+        categories,
         headers: body.headers || {}
       });
-      return sendJson(res, 200, { ok: true, ...result }, req);
+      return sendJson(res, 200, { ok: true, ...result, links: result.links || result.items || [] }, req);
     } catch (e) {
       return sendJson(res, 400, { error: e.message }, req);
     }
@@ -982,13 +1049,19 @@ const server = http.createServer(async (req, res) => {
       recentInterceptedUrls.set(cleanUrl, now);
       recentInterceptedUrls.set(targetCleanUrl, now);
       const cat = idmFeatures.categorize({ fileName: cleanFn, url: targetCleanUrl });
+      const safeHeaders = stripCrossOriginSensitiveHeaders(
+        (body.headers && typeof body.headers === 'object') ? body.headers : {},
+        body.headersOrigin || cleanUrl,
+        targetCleanUrl
+      );
       const item = {
         id: 'int-' + now + '-' + Math.random().toString(36).slice(2, 6),
         url: targetCleanUrl,
         fileName: cleanFn,
         referrer: body.referrer || '',
         source: body.source || 'Bắt link từ Trình duyệt',
-        headers: (body.headers && typeof body.headers === 'object') ? body.headers : {},
+        headers: safeHeaders,
+        headersOrigin: safeUrlOrigin(targetCleanUrl),
         videoQuality: body.videoQuality ? String(body.videoQuality).trim() : '',
         category: cat,
         saveDir: path.join(DEFAULT_SAVE_DIR, cat),
@@ -1229,10 +1302,14 @@ const server = http.createServer(async (req, res) => {
     if (!job) return sendJson(res, 404, { error: 'Không tìm thấy tác vụ tải' }, req);
     const deleteFile = parsedUrl.searchParams.get('deleteFile') === 'true';
     const moveToTrash = parsedUrl.searchParams.get('moveToTrash') !== 'false';
+    try {
+      await job.cancel(deleteFile, { moveToTrashFn: (deleteFile && moveToTrash) ? moveFilesToRecycleBin : null });
+    } catch (e) {
+      return sendJson(res, 500, { error: e.message || 'Không thể xóa tệp an toàn vào Thùng rác' }, req);
+    }
     recordDeletedJob(job);
     batchQueue.remove(job);
     speedLimiter.setJobLimit(id, 0);
-    await job.cancel(deleteFile, { moveToTrashFn: (deleteFile && moveToTrash) ? moveFilesToRecycleBin : null });
     jobs.delete(id);
     saveDeletedItemsRegistry().catch(() => {});
     broadcastState();
