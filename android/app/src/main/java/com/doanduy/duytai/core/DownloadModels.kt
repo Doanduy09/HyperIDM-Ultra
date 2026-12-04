@@ -95,10 +95,11 @@ object FormatCatalog {
         val cleaned = (raw ?: fallback)
             .replace(Regex("""[\u0000-\u001F\u007F]"""), "")
             .replace(Regex("""[\\/:*?"<>|]"""), "_")
+            .replace(Regex("""\.{2,}"""), "_")
             .trim()
             .trim('.')
             .trim()
-        if (cleaned.isBlank() || cleaned == "." || cleaned == "..") return fallback
+        if (cleaned.isBlank() || cleaned.all { it == '_' || it == '.' }) return fallback
         if (cleaned.length <= 200) return cleaned
         val dot = cleaned.lastIndexOf('.')
         return if (dot > 0 && cleaned.length - dot <= 16) {
