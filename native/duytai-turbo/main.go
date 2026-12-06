@@ -12,6 +12,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -27,7 +28,7 @@ import (
 
 const (
 	turboProtoVersion = 1
-	turboAppVersion   = "7.8.0"
+	turboAppVersion   = "7.9.0"
 	defaultUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	sparseThreshold   = 32 * 1024 * 1024
 	writeCoalesceSize = 1024 * 1024
@@ -121,9 +122,12 @@ type OutEvent struct {
 	PeakSpeedBps      int64            `json:"peakSpeedBps,omitempty"`
 	EtaSeconds        *int64           `json:"etaSeconds,omitempty"`
 	ElapsedMs         int64            `json:"elapsedMs,omitempty"`
-	StealCount        int64            `json:"stealCount,omitempty"`
-	RecycleCount      int64            `json:"recycleCount,omitempty"`
-	CdnIPs            []string         `json:"cdnIps,omitempty"`
+	StealCount         int64            `json:"stealCount,omitempty"`
+	RecycleCount       int64            `json:"recycleCount,omitempty"`
+	ActiveWorkers      int              `json:"activeWorkers,omitempty"`
+	ReusedConns        int64            `json:"reusedConns,omitempty"`
+	HedgeWins          int64            `json:"hedgeWins,omitempty"`
+	CdnIPs             []string         `json:"cdnIps,omitempty"`
 	Segments          []SegmentSummary `json:"segments,omitempty"`
 	SegmentsSummarized bool            `json:"segmentsSummarized,omitempty"`
 	StatusCode        int              `json:"statusCode,omitempty"`
@@ -281,18 +285,23 @@ func (tb *tokenBucket) Wait(ctx context.Context, n int) error {
 }
 
 type Segment struct {
-	id         int
-	start      int64
-	current    atomic.Int64
-	committed  atomic.Int64
-	end        atomic.Int64 // inclusive; -1 means unknown length
-	status     string       // guarded by engine.mu
-	speedBps   atomic.Int64
-	bytesWin   atomic.Int64
-	lastDataMs atomic.Int64
-	retries    int
-	slowTicks  int
-	cancelFn   context.CancelFunc
+	id           int
+	start        int64
+	boundMu      sync.Mutex // serializes donor current advance vs tail-split end shrink (zero overlap!)
+	writeMu      sync.Mutex // serializes primary WriteAt flush vs hedge tail WriteAt (zero overwrite!)
+	current      atomic.Int64
+	committed    atomic.Int64
+	end          atomic.Int64 // inclusive; -1 means unknown length
+	status       string       // guarded by engine.mu ("pending" | "downloading" | "completing" | "completed" | "error")
+	speedBps     atomic.Int64
+	bytesWin     atomic.Int64
+	lastDataMs   atomic.Int64
+	retries      int
+	slowTicks    int
+	retryAfterMs int64
+	attemptGen   uint64
+	hedged       bool
+	cancelFn     context.CancelFunc
 }
 
 type speedSample struct {
@@ -316,6 +325,8 @@ type TurboEngine struct {
 	cancelCtx context.CancelFunc
 
 	mu                sync.Mutex
+	cond              *sync.Cond
+	aborted           bool
 	file              *os.File
 	finalURL          string
 	fileName          string
@@ -330,10 +341,14 @@ type TurboEngine struct {
 	serverHeader      string
 	protocol          string
 	segments          []*Segment
+	frontier          int64 // atomic-like unclaimed suffix start guarded by mu; [frontier .. totalBytes-1] is virgin
+	chunkSize         int64 // bounded Keep-Alive work-queue chunk size
 	nextSegID         int
 	effectiveConns    int
+	admittedConns     int
 	targetConns       int
 	activeWorkers     int
+	activeHedges      int
 	rateLimitUntilMs  int64
 	lastCongestionMs  int64
 	lastAimdStepMs    int64
@@ -350,6 +365,8 @@ type TurboEngine struct {
 	peakSpeedBps      atomic.Int64
 	stealCount        atomic.Int64
 	recycleCount      atomic.Int64
+	reusedConns       atomic.Int64
+	hedgeWins         atomic.Int64
 
 	wg            sync.WaitGroup
 	journalMu     sync.Mutex
@@ -389,16 +406,17 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 		initOrigin = urlOrigin(cfg.URL)
 	}
 
-	// Build K independent *http.Transport instances sharing a single TLS ClientSessionCache
-	// so HTTP/2 does NOT collapse K parallel workers onto 1 single TCP socket.
+	// Build K independent *http.Transport instances sharing a single TLS ClientSessionCache.
+	// Up to 128 transports ensure every HTTP/1.1 worker owns a dedicated warm keep-alive socket,
+	// while HTTP/2 workers share half the pool (2 multiplexed streams per TCP pipe) to cut cold TLS handshakes.
 	poolSize := cfg.MaxConnections
-	if poolSize > 64 {
-		poolSize = 64
+	if poolSize > 128 {
+		poolSize = 128
 	}
 	if poolSize < 1 {
 		poolSize = 1
 	}
-	sessCache := tls.NewLRUClientSessionCache(256)
+	sessCache := tls.NewLRUClientSessionCache(512)
 	transports := make([]*http.Transport, poolSize)
 	clients := make([]*http.Client, poolSize)
 	checkRedir := makeRedirectChecker(initOrigin, origHeaders, enforceSafe)
@@ -410,9 +428,9 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 			ForceAttemptHTTP2:     true,
 			DisableCompression:    true, // Critical: preserve raw Content-Length / Range byte offsets.
 			MaxIdleConns:          4,
-			MaxIdleConnsPerHost:   2,
-			MaxConnsPerHost:       2,
-			IdleConnTimeout:       30 * time.Second,
+			MaxIdleConnsPerHost:   4,
+			MaxConnsPerHost:       4,
+			IdleConnTimeout:       45 * time.Second,
 			TLSHandshakeTimeout:   12 * time.Second,
 			ResponseHeaderTimeout: 18 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
@@ -432,24 +450,26 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 	}
 
 	e := &TurboEngine{
-		cfg:           cfg,
-		emitter:       emitter,
-		dialer:        dialer,
-		limiter:       newTokenBucket(cfg.InitialLimitBps),
-		sessionCache:  sessCache,
-		transports:    transports,
-		clients:       clients,
-		origHeaders:   origHeaders,
-		initialOrigin: initOrigin,
-		ctx:           ctx,
-		cancelCtx:     cancel,
-		finalURL:      cfg.FinalURL,
-		fileName:      cfg.FileName,
-		filePath:      cfg.FilePath,
-		stateFilePath: cfg.StateFilePath,
+		cfg:            cfg,
+		emitter:        emitter,
+		dialer:         dialer,
+		limiter:        newTokenBucket(cfg.InitialLimitBps),
+		sessionCache:   sessCache,
+		transports:     transports,
+		clients:        clients,
+		origHeaders:    origHeaders,
+		initialOrigin:  initOrigin,
+		ctx:            ctx,
+		cancelCtx:      cancel,
+		finalURL:       cfg.FinalURL,
+		fileName:       cfg.FileName,
+		filePath:       cfg.FilePath,
+		stateFilePath:  cfg.StateFilePath,
 		effectiveConns: cfg.MaxConnections,
+		admittedConns:  minInt(16, cfg.MaxConnections),
 		targetConns:    cfg.MaxConnections,
 	}
+	e.cond = sync.NewCond(&e.mu)
 	if e.finalURL == "" {
 		e.finalURL = cfg.URL
 	}
@@ -458,6 +478,51 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 		return &b
 	}
 	return e
+}
+
+// signalAbort marks aborted under lock, wakes every worker blocked on cond.Wait, and cancels I/O contexts.
+func (e *TurboEngine) signalAbort() {
+	e.mu.Lock()
+	e.aborted = true
+	e.cond.Broadcast()
+	e.mu.Unlock()
+	e.cancelCtx()
+}
+
+func (e *TurboEngine) clientForSlot(slot int) *http.Client {
+	n := len(e.clients)
+	if n == 0 {
+		return nil
+	}
+	if strings.HasPrefix(e.protocol, "HTTP/2") && e.targetConns > 8 {
+		// Multiplex 2 streams per physical TCP pipe on HTTP/2: cuts TLS handshakes in half while preserving high aggregate cwnd.
+		h2Pool := maxInt(8, minInt(n, (e.targetConns+1)/2))
+		return e.clients[slot%h2Pool]
+	}
+	return e.clients[slot%n]
+}
+
+func (e *TurboEngine) alternateClientForSlot(slot int) *http.Client {
+	n := len(e.clients)
+	if n <= 1 {
+		return e.clients[0]
+	}
+	if strings.HasPrefix(e.protocol, "HTTP/2") && e.targetConns > 8 {
+		h2Pool := maxInt(8, minInt(n, (e.targetConns+1)/2))
+		return e.clients[(slot+h2Pool/2+1)%h2Pool]
+	}
+	return e.clients[(slot+n/2+1)%n]
+}
+
+func (e *TurboEngine) scheduleWakeAfter(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	time.AfterFunc(d, func() {
+		e.mu.Lock()
+		e.cond.Broadcast()
+		e.mu.Unlock()
+	})
 }
 
 func (e *TurboEngine) closeTransports() {
@@ -825,10 +890,77 @@ func (e *TurboEngine) tryLoadJournal() bool {
 		}
 		e.segments = segs
 		e.nextSegID = maxID + 1
+		e.frontier = e.totalBytes
+		e.chunkSize = computeChunkSize(e.totalBytes, e.targetConns, e.finalURL)
+		// If the trailing pending segment is a large untouched virgin suffix, reclaim it into the bounded frontier work-queue!
+		if e.acceptRanges && e.totalBytes > 0 && len(e.segments) > 0 {
+			last := e.segments[len(e.segments)-1]
+			if last.status == "pending" && last.committed.Load() == last.start && last.end.Load() == e.totalBytes-1 && (last.end.Load()-last.start+1) > e.chunkSize {
+				e.frontier = last.start
+				e.segments = e.segments[:len(e.segments)-1]
+			}
+		}
 		e.downloadedBytes.Store(dl)
 		return true
 	}
 	return false
+}
+
+// compactCompletedSegmentsLocked merges adjacent fully completed segments in-place (caller MUST hold e.mu).
+// Keeps both RAM and .hyper.json bounded to O(activeWorkers) even on multi-GB files with thousands of chunks.
+func (e *TurboEngine) compactCompletedSegmentsLocked() {
+	if len(e.segments) < 2 {
+		return
+	}
+	sort.Slice(e.segments, func(i, j int) bool { return e.segments[i].start < e.segments[j].start })
+	out := make([]*Segment, 0, len(e.segments))
+	for _, s := range e.segments {
+		if len(out) > 0 {
+			prev := out[len(out)-1]
+			prevEnd := prev.end.Load()
+			if prev.status == "completed" && s.status == "completed" && prevEnd >= prev.start && prevEnd+1 == s.start {
+				newEnd := s.end.Load()
+				prev.end.Store(newEnd)
+				if newEnd >= prev.start {
+					prev.current.Store(newEnd + 1)
+					prev.committed.Store(newEnd + 1)
+				}
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	e.segments = out
+}
+
+func computeChunkSize(totalBytes int64, targetConns int, finalURL string) int64 {
+	if totalBytes <= 0 {
+		return 1024 * 1024
+	}
+	if strings.Contains(strings.ToLower(finalURL), "googlevideo.com") && totalBytes > 4*1024*1024 {
+		return maxInt64(2*1024*1024, minInt64(4*1024*1024, (totalBytes+1023)/1024))
+	}
+	conns := maxInt(1, targetConns)
+	// Ensure >= 4 dynamic work-queue rotations per worker so fast pipes automatically out-pull slow ones without TCP teardown.
+	fair := totalBytes / int64(conns*4)
+	var minB, maxB int64
+	switch {
+	case totalBytes < 4*1024*1024:
+		minB, maxB = 128*1024, 256*1024
+	case totalBytes < 32*1024*1024:
+		minB, maxB = 256*1024, 1024*1024
+	case totalBytes < 256*1024*1024:
+		minB, maxB = 512*1024, 2*1024*1024
+	case totalBytes < 2*1024*1024*1024:
+		minB, maxB = 1024*1024, 4*1024*1024
+	default:
+		minB, maxB = 4*1024*1024, 8*1024*1024
+	}
+	sz := maxInt64(minB, minInt64(maxB, fair))
+	// Align to 64 KB boundary for clean NVMe page alignment.
+	const align = 64 * 1024
+	sz = ((sz + align - 1) / align) * align
+	return maxInt64(minB, sz)
 }
 
 func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
@@ -838,17 +970,16 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 	e.journalMu.Lock()
 	defer e.journalMu.Unlock()
 
-	if syncFile {
-		e.mu.Lock()
-		f := e.file
-		e.mu.Unlock()
-		if f != nil {
-			_ = f.Sync()
-		}
-	}
-
+	// CRITICAL DURABILITY ORDER (Codex P1-3):
+	// 1) Freeze committed snapshot under e.mu first,
+	// 2) Unlock e.mu and f.Sync() the payload file so every byte claimed in the snapshot is durable on disk,
+	// 3) Atomically write & rename .hyper.json.tmp -> .hyper.json.
 	e.mu.Lock()
-	segs := make([]JournalSegment, 0, len(e.segments))
+	e.compactCompletedSegmentsLocked()
+	f := e.file
+	segs := make([]JournalSegment, 0, len(e.segments)+1)
+	maxID := e.nextSegID
+	var verifiedDl int64
 	for _, s := range e.segments {
 		endVal := s.end.Load()
 		cur := s.committed.Load()
@@ -865,6 +996,10 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 				cur = endVal + 1
 			}
 		}
+		if s.id >= maxID {
+			maxID = s.id + 1
+		}
+		verifiedDl += maxInt64(0, cur-s.start)
 		segs = append(segs, JournalSegment{
 			ID:        s.id,
 			Start:     s.start,
@@ -872,6 +1007,18 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 			Committed: cur,
 			End:       endVal,
 			Status:    st,
+		})
+	}
+	// Always serialize any remaining unclaimed frontier [frontier .. totalBytes-1] as a contiguous pending suffix
+	// so .hyper.json covers [0 .. totalBytes-1] with zero gaps and 100% Option 1 JS compatibility.
+	if e.acceptRanges && e.totalBytes > 0 && e.frontier < e.totalBytes && !forceCompleted {
+		segs = append(segs, JournalSegment{
+			ID:        maxID,
+			Start:     e.frontier,
+			Current:   e.frontier,
+			Committed: e.frontier,
+			End:       e.totalBytes - 1,
+			Status:    "pending",
 		})
 	}
 	elapsed := e.priorElapsedMs
@@ -886,7 +1033,7 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 		FilePath:        e.filePath,
 		TotalBytes:      e.totalBytes,
 		ProbeTotalBytes: e.probeTotalBytes,
-		DownloadedBytes: e.downloadedBytes.Load(),
+		DownloadedBytes: verifiedDl,
 		AcceptRanges:    e.acceptRanges,
 		ETag:            e.etag,
 		LastModified:    e.lastModified,
@@ -895,6 +1042,13 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 		Segments:        segs,
 	}
 	e.mu.Unlock()
+
+	if syncFile && f != nil {
+		if err := f.Sync(); err != nil {
+			// Never advertise unsynced bytes in .hyper.json if payload sync failed.
+			return
+		}
+	}
 
 	data, err := json.Marshal(jf)
 	if err != nil {
@@ -916,13 +1070,15 @@ func (e *TurboEngine) saveJournal(syncFile bool, forceCompleted bool) {
 	}
 }
 
-func (e *TurboEngine) initFreshSegments() {
+func (e *TurboEngine) initFreshSegments(initEnd int64) {
 	e.segments = nil
 	e.downloadedBytes.Store(0)
 
 	if !e.acceptRanges || e.totalBytes <= 0 {
 		e.effectiveConns = 1
+		e.admittedConns = 1
 		e.targetConns = 1
+		e.frontier = e.totalBytes
 		seg := &Segment{id: 0, start: 0, status: "pending"}
 		if e.totalBytes > 0 {
 			seg.end.Store(e.totalBytes - 1)
@@ -934,147 +1090,168 @@ func (e *TurboEngine) initFreshSegments() {
 		return
 	}
 
-	// Smart concurrency scaling: fast parallelism for medium files, capped cleanly for small files.
+	// Smart concurrency scaling: saturate medium & large files with full maxConnections while avoiding waste on tiny files.
 	smartCap := e.cfg.MaxConnections
-	minSplit := int64(512 * 1024)
 	if e.totalBytes < 256*1024 {
 		smartCap = 1
 	} else if e.totalBytes < 4*1024*1024 {
-		minSplit = 128 * 1024
-		if smartCap > 16 {
-			smartCap = 16
-		}
+		smartCap = minInt(smartCap, 16)
 	} else if e.totalBytes < 16*1024*1024 {
-		minSplit = 256 * 1024
-		if smartCap > 32 {
-			smartCap = 32
-		}
+		smartCap = minInt(smartCap, 32)
 	}
 	if smartCap < 1 {
 		smartCap = 1
 	}
 	e.targetConns = smartCap
 	e.effectiveConns = smartCap
+	e.admittedConns = minInt(16, smartCap)
+	e.chunkSize = computeChunkSize(e.totalBytes, smartCap, e.finalURL)
 
-	// For googlevideo.com, slice into bounded 4MB chunks to defeat YouTube per-range throttling.
-	if strings.Contains(strings.ToLower(e.finalURL), "googlevideo.com") && e.totalBytes > 4*1024*1024 {
-		microSize := maxInt64(2*1024*1024, minInt64(8*1024*1024, (e.totalBytes+1023)/1024))
-		numChunks := int((e.totalBytes + microSize - 1) / microSize)
-		for i := 0; i < numChunks; i++ {
-			st := int64(i) * microSize
-			en := minInt64(e.totalBytes-1, int64(i+1)*microSize-1)
-			seg := &Segment{id: i, start: st, status: "pending"}
-			seg.current.Store(st)
-			seg.committed.Store(st)
-			seg.end.Store(en)
-			e.segments = append(e.segments, seg)
-		}
-		e.nextSegID = numChunks
-		return
+	// Chunk #0 belongs to ALREADY-OPEN Conn #1 ([0 .. initSegEnd]), finishing cleanly to io.EOF for 100% HTTP/1.1 reuse!
+	// All remaining bytes [initSegEnd+1 .. totalBytes-1] live in the Bounded Keep-Alive Frontier Work-Queue!
+	initSegEnd := e.totalBytes - 1
+	if initEnd >= 0 && initEnd < initSegEnd {
+		initSegEnd = initEnd
 	}
-
-	count := int(minInt64(int64(smartCap), maxInt64(1, e.totalBytes/minSplit)))
-	chunkSize := e.totalBytes / int64(count)
-	for i := 0; i < count; i++ {
-		st := int64(i) * chunkSize
-		en := st + chunkSize - 1
-		if i == count-1 {
-			en = e.totalBytes - 1
-		}
-		seg := &Segment{id: i, start: st, status: "pending"}
-		seg.current.Store(st)
-		seg.committed.Store(st)
-		seg.end.Store(en)
-		e.segments = append(e.segments, seg)
-	}
-	e.nextSegID = count
+	seg0 := &Segment{id: 0, start: 0, status: "pending"}
+	seg0.current.Store(0)
+	seg0.committed.Store(0)
+	seg0.end.Store(initSegEnd)
+	e.segments = []*Segment{seg0}
+	e.frontier = initSegEnd + 1
+	e.nextSegID = 1
 }
 
+// summarizeSegments maps live segment coverage spatially across uniform byte buckets for crisp UI display.
 func (e *TurboEngine) summarizeSegments(maxBuckets int) ([]SegmentSummary, bool) {
-	e.mu.Lock()
-	src := make([]*Segment, len(e.segments))
-	copy(src, e.segments)
-	statuses := make([]string, len(src))
-	for i, s := range src {
-		statuses[i] = s.status
+	type segSnap struct {
+		start  int64
+		cur    int64
+		end    int64
+		status string
+		spd    int64
 	}
+	e.mu.Lock()
+	snaps := make([]segSnap, 0, len(e.segments)+1)
+	for _, s := range e.segments {
+		snaps = append(snaps, segSnap{
+			start:  s.start,
+			cur:    s.current.Load(),
+			end:    s.end.Load(),
+			status: s.status,
+			spd:    s.speedBps.Load(),
+		})
+	}
+	frontier := e.frontier
+	total := e.totalBytes
+	targetConns := e.targetConns
 	e.mu.Unlock()
 
-	if len(src) == 0 {
+	if len(snaps) == 0 && (total <= 0 || frontier >= total) {
 		return []SegmentSummary{}, false
 	}
-	summarized := len(src) > maxBuckets
-	buckets := len(src)
+	if total <= 0 {
+		s := snaps[0]
+		return []SegmentSummary{{
+			ID:       0,
+			Start:    s.start,
+			Current:  s.cur,
+			End:      s.end,
+			Status:   s.status,
+			SpeedBps: s.spd,
+			Progress: 0,
+		}}, false
+	}
+	if frontier < total {
+		snaps = append(snaps, segSnap{
+			start:  frontier,
+			cur:    frontier,
+			end:    total - 1,
+			status: "pending",
+		})
+	}
+
+	buckets := maxInt(1, minInt(maxBuckets, maxInt(targetConns, len(snaps))))
+	if total < int64(buckets)*64*1024 {
+		buckets = maxInt(1, int(total/(64*1024)))
+	}
 	if buckets > maxBuckets {
 		buckets = maxBuckets
 	}
+	chunkLen := (total + int64(buckets) - 1) / int64(buckets)
 	out := make([]SegmentSummary, 0, buckets)
 	for b := 0; b < buckets; b++ {
-		sIdx := (b * len(src)) / buckets
-		eIdx := ((b + 1) * len(src)) / buckets
-		if eIdx <= sIdx {
-			eIdx = sIdx + 1
+		bStart := int64(b) * chunkLen
+		if bStart >= total {
+			break
 		}
-		first := src[sIdx]
-		last := src[eIdx-1]
-		var done, totalLen, spd int64
-		allDone := true
+		bEnd := minInt64(total-1, bStart+chunkLen-1)
+		bTotal := bEnd - bStart + 1
+		var bDone, bSpd int64
 		anyDl := false
-		for i := sIdx; i < eIdx; i++ {
-			s := src[i]
-			en := s.end.Load()
-			cur := s.current.Load()
-			if en >= s.start {
-				totalLen += (en - s.start + 1)
+		for _, s := range snaps {
+			if s.end < bStart || s.start > bEnd {
+				continue
 			}
-			done += maxInt64(0, cur-s.start)
-			if statuses[i] != "completed" {
-				allDone = false
+			ovStart := maxInt64(bStart, s.start)
+			ovEnd := minInt64(bEnd, s.end)
+			if ovEnd < ovStart {
+				continue
 			}
-			if statuses[i] == "downloading" {
+			if s.status == "completed" {
+				bDone += (ovEnd - ovStart + 1)
+			} else if s.cur > ovStart {
+				bDone += minInt64(ovEnd+1, s.cur) - ovStart
+			}
+			if s.status == "downloading" || s.status == "completing" {
 				anyDl = true
-				spd += s.speedBps.Load()
+				bSpd += s.spd
 			}
 		}
-		segEnd := last.end.Load()
-		segCur := first.start + done
+		if bDone > bTotal {
+			bDone = bTotal
+		}
 		st := "pending"
-		if allDone {
+		if bDone >= bTotal {
 			st = "completed"
-			if segEnd >= first.start {
-				segCur = segEnd + 1
-			}
 		} else if anyDl {
 			st = "downloading"
 		}
-		prog := 100
-		if totalLen > 0 {
-			prog = int(minInt64(100, (done*100)/totalLen))
-		}
+		prog := int(minInt64(100, (bDone*100)/maxInt64(1, bTotal)))
 		out = append(out, SegmentSummary{
 			ID:       b,
-			Start:    first.start,
-			Current:  segCur,
-			End:      segEnd,
+			Start:    bStart,
+			Current:  bStart + bDone,
+			End:      bEnd,
 			Status:   st,
-			SpeedBps: spd,
+			SpeedBps: bSpd,
 			Progress: prog,
 		})
 	}
-	return out, summarized
+	return out, len(snaps) > maxBuckets || frontier < total
 }
 
-// startInitialRequest opens Connection #1 with `Range: bytes=0-` (Zero-Startup-Tax IDM model).
-// Returns the live response and its per-request cancel func so the stall watchdog can interrupt blocked body reads.
+// startInitialRequest opens Connection #1 with bounded `Range: bytes=0-1048575` (Zero-Startup-Tax + 100% HTTP/1.1 Keep-Alive Reuse!).
+// Small files (<=1MB) finish completely in 1 RTT; larger files hand Chunk #0 cleanly to Worker #0 which finishes to exact io.EOF and recycles its warm socket.
 func (e *TurboEngine) startInitialRequest() (*http.Response, int64, context.CancelFunc, bool, error) {
 	target := e.finalURL
 	useRange := true
+	initEnd := int64(1024*1024 - 1)
+	if e.cfg.MaxBytesLimit > 0 && e.cfg.MaxBytesLimit < 1024*1024 {
+		initEnd = e.cfg.MaxBytesLimit - 1
+	}
 	for attempt := 0; attempt <= 3; attempt++ {
 		if e.ctx.Err() != nil {
 			return nil, 0, nil, false, e.ctx.Err()
 		}
 		reqCtx, reqCancel := context.WithCancel(e.ctx)
-		req, err := e.buildRequest(reqCtx, target, 0, -1, useRange, false)
+		var req *http.Request
+		var err error
+		if useRange {
+			req, err = e.buildRequest(reqCtx, target, 0, initEnd, false, false)
+		} else {
+			req, err = e.buildRequest(reqCtx, target, 0, -1, false, false)
+		}
 		if err != nil {
 			reqCancel()
 			return nil, 0, nil, false, err
@@ -1167,6 +1344,13 @@ func (e *TurboEngine) startInitialRequest() (*http.Response, int64, context.Canc
 				e.probeTotalBytes = total
 				e.totalBytes = total
 				wireEnd = endPos
+			} else if useRange {
+				// Bounded 206 with unknown total (e.g. `Content-Range: bytes 0-1048575/*`) cannot safely truncate at 1 MiB;
+				// retry once as an unbounded GET so the entire file streams cleanly!
+				_ = resp.Body.Close()
+				reqCancel()
+				useRange = false
+				continue
 			} else if resp.ContentLength > 0 {
 				e.acceptRanges = false
 				e.totalBytes = resp.ContentLength
@@ -1208,6 +1392,14 @@ func (e *TurboEngine) consumeStream(seg *Segment, resp *http.Response, wireEnd i
 		if len(coalesce) == 0 {
 			return nil
 		}
+		seg.writeMu.Lock()
+		defer seg.writeMu.Unlock()
+		// If a hedged tail racer already durably committed the entire segment, drop redundant primary flush cleanly.
+		segEnd := seg.end.Load()
+		if segEnd >= 0 && seg.committed.Load() > segEnd {
+			coalesce = coalesce[:0]
+			return nil
+		}
 		e.mu.Lock()
 		f := e.file
 		e.mu.Unlock()
@@ -1226,7 +1418,9 @@ func (e *TurboEngine) consumeStream(seg *Segment, resp *http.Response, wireEnd i
 			written += n
 		}
 		newCommitted := coalesceOff + int64(len(coalesce))
-		seg.committed.Store(newCommitted)
+		if newCommitted > seg.committed.Load() {
+			seg.committed.Store(newCommitted)
+		}
 		coalesceOff = newCommitted
 		coalesce = coalesce[:0]
 		return nil
@@ -1254,37 +1448,49 @@ func (e *TurboEngine) consumeStream(seg *Segment, resp *http.Response, wireEnd i
 			}
 		}
 
+		// Rate-limit BEFORE reading so no stolen boundary can ever race while blocked in limiter.Wait().
+		if e.limiter.IsLimited() {
+			if lerr := e.limiter.Wait(e.ctx, maxRead); lerr != nil {
+				_ = flushCoalesce()
+				return lerr
+			}
+		}
+
 		n, rerr := resp.Body.Read(readBuf[:maxRead])
 		if n > 0 {
-			// Re-check atomic seg.end AFTER Read() in case another worker stole a suffix while blocked in Read()!
+			// Hold per-segment boundMu ONLY across pure RAM boundary check + current advance so tail-split can NEVER overlap!
+			seg.boundMu.Lock()
 			curEnd = seg.end.Load()
 			curPos = seg.current.Load()
 			usable := n
+			overEnd := false
 			if curEnd >= 0 {
 				allowed := curEnd - curPos + 1
 				if allowed <= 0 {
-					if err := flushCoalesce(); err != nil {
-						return err
-					}
-					return nil
-				}
-				if int64(usable) > allowed {
+					overEnd = true
+					usable = 0
+				} else if int64(usable) > allowed {
 					usable = int(allowed)
 				}
 			}
-
-			if e.limiter.IsLimited() {
-				if lerr := e.limiter.Wait(e.ctx, usable); lerr != nil {
-					_ = flushCoalesce()
-					return lerr
-				}
+			if usable > 0 {
+				seg.current.Add(int64(usable))
+				seg.bytesWin.Add(int64(usable))
+				seg.lastDataMs.Store(time.Now().UnixMilli())
+				e.downloadedBytes.Add(int64(usable))
 			}
+			reachedEnd := curEnd >= 0 && seg.current.Load() > curEnd
+			seg.boundMu.Unlock()
 
-			coalesce = append(coalesce, readBuf[:usable]...)
-			seg.current.Add(int64(usable))
-			seg.bytesWin.Add(int64(usable))
-			seg.lastDataMs.Store(time.Now().UnixMilli())
-			e.downloadedBytes.Add(int64(usable))
+			if overEnd {
+				if err := flushCoalesce(); err != nil {
+					return err
+				}
+				return nil
+			}
+			if usable > 0 {
+				coalesce = append(coalesce, readBuf[:usable]...)
+			}
 
 			if len(coalesce) >= writeCoalesceSize {
 				if err := flushCoalesce(); err != nil {
@@ -1292,10 +1498,15 @@ func (e *TurboEngine) consumeStream(seg *Segment, resp *http.Response, wireEnd i
 				}
 			}
 
-			// If we reached a shortened boundary (seg.end < wireEnd), close immediately to stop server streaming.
-			if curEnd >= 0 && seg.current.Load() > curEnd {
+			if reachedEnd {
 				if err := flushCoalesce(); err != nil {
 					return err
+				}
+				// CRITICAL FOR 100% HTTP/1.1 KEEP-ALIVE REUSE (only on exact Content-Length responses where EOF is non-blocking):
+				// Read the trailing io.EOF so Go net/http returns the warm TCP+TLS socket to idleConn without stalling chunked/H2 streams!
+				if wireEnd >= 0 && curEnd == wireEnd && resp.ContentLength >= 0 && !errors.Is(rerr, io.EOF) {
+					var eofProbe [1]byte
+					_, _ = resp.Body.Read(eofProbe[:])
 				}
 				return nil
 			}
@@ -1317,57 +1528,177 @@ func (e *TurboEngine) consumeStream(seg *Segment, resp *http.Response, wireEnd i
 	}
 }
 
+func (e *TurboEngine) hasUnfinishedWorkLocked() bool {
+	if e.acceptRanges && e.totalBytes > 0 && e.frontier < e.totalBytes {
+		return true
+	}
+	for _, s := range e.segments {
+		if s.status == "pending" || s.status == "downloading" || s.status == "completing" {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *TurboEngine) runWorkerLoop(slot int, preOpenedSeg *Segment, preOpenedResp *http.Response, preWireEnd int64, preCancel context.CancelFunc) {
 	defer e.wg.Done()
-	client := e.clients[slot%len(e.clients)]
+	client := e.clientForSlot(slot)
 
 	if preOpenedSeg != nil && preOpenedResp != nil {
 		e.executeAssignedSegment(slot, client, preOpenedSeg, preOpenedResp, preWireEnd, preCancel)
 	}
 
 	for {
-		if e.ctx.Err() != nil {
+		e.mu.Lock()
+		var seg *Segment
+		var isHedge bool
+		for {
+			if e.aborted || e.ctx.Err() != nil || e.fatalErr != nil {
+				e.mu.Unlock()
+				return
+			}
+			seg, isHedge = e.claimNextWorkLocked()
+			if seg != nil {
+				break
+			}
+			if !e.hasUnfinishedWorkLocked() {
+				e.mu.Unlock()
+				return
+			}
+			e.cond.Wait()
+		}
+		e.mu.Unlock()
+
+		if isHedge {
+			e.executeHedgedTailRace(slot, seg)
+		} else {
+			e.executeAssignedSegment(slot, client, seg, nil, -1, nil)
+		}
+	}
+}
+
+func (e *TurboEngine) attachReuseTrace(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused {
+				e.reusedConns.Add(1)
+			}
+		},
+	})
+}
+
+// executeHedgedTailRace implements Google "The Tail at Scale" Buffer-Then-CAS speculative racing for final <=256KB stragglers.
+// Reads the entire small tail range into memory on an alternate transport/CDN edge IP; only the atomic winner writes to disk.
+func (e *TurboEngine) executeHedgedTailRace(slot int, seg *Segment) {
+	defer func() {
+		e.mu.Lock()
+		seg.hedged = false
+		if e.activeHedges > 0 {
+			e.activeHedges--
+		}
+		e.cond.Broadcast()
+		e.mu.Unlock()
+	}()
+
+	curStart := seg.committed.Load()
+	if curStart < seg.start {
+		curStart = seg.start
+	}
+	curEnd := seg.end.Load()
+	if curEnd < curStart {
+		return
+	}
+	expectedLen := curEnd - curStart + 1
+	if expectedLen <= 0 || expectedLen > 256*1024 {
+		return
+	}
+
+	hCtx, hCancel := context.WithTimeout(e.ctx, 4*time.Second)
+	defer hCancel()
+	req, err := e.buildRequest(e.attachReuseTrace(hCtx), e.finalURL, curStart, curEnd, false, true)
+	if err != nil {
+		return
+	}
+	altClient := e.alternateClientForSlot(slot)
+	resp, err := altClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 206 {
+		return
+	}
+	if _, _, _, ok := e.validate206(resp.Header.Get("Content-Range"), curStart, curEnd, false); !ok {
+		return
+	}
+	buf := make([]byte, expectedLen)
+	if _, err := io.ReadFull(resp.Body, buf); err != nil {
+		return
+	}
+	var eofProbe [1]byte
+	_, _ = resp.Body.Read(eofProbe[:])
+
+	// Atomically claim write completion ownership ONLY if primary has not already completed or mutated boundaries.
+	e.mu.Lock()
+	if e.aborted || e.ctx.Err() != nil || seg.status != "downloading" || seg.end.Load() != curEnd {
+		e.mu.Unlock()
+		return
+	}
+	seg.status = "completing"
+	primaryCancel := seg.cancelFn
+	f := e.file
+	e.mu.Unlock()
+
+	if primaryCancel != nil {
+		primaryCancel()
+	}
+	if f == nil {
+		e.mu.Lock()
+		if seg.status == "completing" {
+			seg.status = "pending"
+		}
+		e.cond.Broadcast()
+		e.mu.Unlock()
+		return
+	}
+
+	seg.writeMu.Lock()
+	written := 0
+	for written < len(buf) {
+		n, werr := f.WriteAt(buf[written:], curStart+int64(written))
+		if werr != nil || n <= 0 {
+			seg.writeMu.Unlock()
+			e.mu.Lock()
+			if seg.status == "completing" {
+				seg.status = "pending"
+			}
+			e.cond.Broadcast()
+			e.mu.Unlock()
 			return
 		}
-		seg := e.claimNextSegment()
-		if seg == nil {
-			// Never terminate idle workers prematurely while other segments are still downloading:
-			// keep the fleet ready to steal tail stragglers or resume after rate-limit cooldown!
-			e.mu.Lock()
-			rlUntil := e.rateLimitUntilMs
-			hasUnfinished := false
-			for _, s := range e.segments {
-				if s.status == "pending" || s.status == "downloading" {
-					hasUnfinished = true
-					break
-				}
-			}
-			fatal := e.fatalErr != nil
-			e.mu.Unlock()
-			if !hasUnfinished || fatal {
-				return
-			}
-			wait := 80 * time.Millisecond
-			if rlUntil > time.Now().UnixMilli() {
-				w := time.Duration(rlUntil-time.Now().UnixMilli()) * time.Millisecond
-				if w > wait {
-					wait = w
-				}
-				if wait > 1500*time.Millisecond {
-					wait = 1500 * time.Millisecond
-				}
-			}
-			t := time.NewTimer(wait)
-			select {
-			case <-e.ctx.Done():
-				t.Stop()
-				return
-			case <-t.C:
-				continue
-			}
-		}
-		e.executeAssignedSegment(slot, client, seg, nil, -1, nil)
+		written += n
 	}
+	targetPos := curEnd + 1
+	if targetPos > seg.committed.Load() {
+		seg.committed.Store(targetPos)
+	}
+	seg.writeMu.Unlock()
+
+	e.mu.Lock()
+	prevCur := seg.current.Swap(targetPos)
+	if targetPos > prevCur {
+		e.downloadedBytes.Add(targetPos - prevCur)
+	}
+	seg.status = "completed"
+	seg.speedBps.Store(0)
+	seg.retries = 0
+	seg.slowTicks = 0
+	e.hedgeWins.Add(1)
+	if len(e.segments) > 64 {
+		e.compactCompletedSegmentsLocked()
+	}
+	e.cond.Broadcast()
+	e.mu.Unlock()
 }
 
 func (e *TurboEngine) executeAssignedSegment(slot int, client *http.Client, seg *Segment, preResp *http.Response, preWireEnd int64, preCancel context.CancelFunc) {
@@ -1379,13 +1710,18 @@ func (e *TurboEngine) executeAssignedSegment(slot int, client *http.Client, seg 
 		}
 	}
 	e.mu.Lock()
+	seg.attemptGen++
+	myGen := seg.attemptGen
 	seg.cancelFn = cancelAll
 	seg.lastDataMs.Store(time.Now().UnixMilli())
 	e.mu.Unlock()
 	defer func() {
 		cancelAll()
 		e.mu.Lock()
-		seg.cancelFn = nil
+		// Generation fence: never let a stale attempt clear a newer retry's cancelFn!
+		if seg.attemptGen == myGen {
+			seg.cancelFn = nil
+		}
 		e.mu.Unlock()
 	}()
 
@@ -1412,7 +1748,7 @@ func (e *TurboEngine) executeAssignedSegment(slot int, client *http.Client, seg 
 		if !e.acceptRanges {
 			reqStart, reqEnd = 0, -1
 		}
-		req, err = e.buildRequest(wCtx, e.finalURL, reqStart, reqEnd, false, e.acceptRanges)
+		req, err = e.buildRequest(e.attachReuseTrace(wCtx), e.finalURL, reqStart, reqEnd, false, e.acceptRanges)
 		if err == nil {
 			var resp *http.Response
 			resp, err = client.Do(req)
@@ -1463,111 +1799,176 @@ func (e *TurboEngine) executeAssignedSegment(slot int, client *http.Client, seg 
 	e.finishSegment(seg, err, 0, 0)
 }
 
-func (e *TurboEngine) claimNextSegment() *Segment {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if e.ctx.Err() != nil || e.fatalErr != nil {
-		return nil
+// claimNextWorkLocked assigns work in strict 4-phase HyperSaturation priority (caller MUST hold e.mu):
+//   Phase 1: Ready pending segment (retry/resumed) whose backoff has elapsed.
+//   Phase 2: Bounded Keep-Alive Frontier Work-Queue (immutable chunks -> 100% HTTP/1.1 Keep-Alive reuse, ZERO socket teardown!).
+//   Phase 3: Tail-Sprint IDM In-Half Dynamic Splitting (when frontier == totalBytes, down to 64KB chunks).
+//   Phase 4: Google "The Tail at Scale" Buffer-Then-CAS Hedged Tail Race (for final <=256KB stragglers).
+func (e *TurboEngine) claimNextWorkLocked() (*Segment, bool) {
+	if e.aborted || e.ctx.Err() != nil || e.fatalErr != nil {
+		return nil, false
 	}
 	nowMs := time.Now().UnixMilli()
 	if nowMs < e.rateLimitUntilMs {
-		return nil
+		return nil, false
 	}
-	if e.activeWorkers >= e.effectiveConns {
-		return nil
-	}
-
-	// 1. Prefer any pending segment first.
-	for _, s := range e.segments {
-		if s.status == "pending" {
-			s.status = "downloading"
-			s.lastDataMs.Store(nowMs)
-			e.activeWorkers++
-			return s
-		}
+	connBudget := minInt(e.effectiveConns, e.admittedConns)
+	if connBudget < 1 {
+		connBudget = 1
 	}
 
-	// 2. Smart ETA-Weighted Work-Stealing:
-	//    Keep all slots fed whenever a donor has >= 0.45s of work left (so splitting beats letting donor finish alone),
-	//    while never assassinating fast sockets that are already within < 0.45s of finishing!
-	if !e.acceptRanges || e.totalBytes <= 0 || len(e.segments) >= 1024 {
-		return nil
-	}
-	dl := e.downloadedBytes.Load()
-	remTotal := e.totalBytes - dl
-	// Dual-guarded Tail Zone: BOTH >= 85% downloaded AND <= 32MB remaining.
-	inTailZone := (float64(dl)/float64(e.totalBytes) >= 0.85) && (remTotal <= 32*1024*1024)
-
-	minSplit := int64(512 * 1024)
-	if e.totalBytes > 256*1024*1024 && !inTailZone {
-		minSplit = 2 * 1024 * 1024
-	} else if inTailZone {
-		minSplit = 128 * 1024
-	}
-
-	var donor *Segment
-	var bestScore float64 = -1
-	var donorRem int64
-	for _, s := range e.segments {
-		if s.status != "downloading" {
-			continue
-		}
-		cur := s.current.Load()
-		en := s.end.Load()
-		rem := en - cur + 1
-		if rem < minSplit*2 {
-			continue
-		}
-		spd := s.speedBps.Load()
-		// If donor is already flying fast and will finish in < 450ms, do NOT kill its warm socket!
-		if spd > 0 {
-			etaSec := float64(rem) / float64(spd)
-			if !inTailZone && etaSec < 0.45 {
-				continue
-			}
-			if inTailZone && etaSec < 0.25 {
-				continue
+	// Phase 1: Ready pending segment (e.g., resumed segment or retry whose backoff expired).
+	if e.activeWorkers < connBudget {
+		for _, s := range e.segments {
+			if s.status == "pending" && nowMs >= s.retryAfterMs {
+				s.status = "downloading"
+				s.lastDataMs.Store(nowMs)
+				e.activeWorkers++
+				return s, false
 			}
 		}
-		effSpd := float64(maxInt64(64*1024, spd))
-		score := float64(rem) / effSpd
-		if score > bestScore {
-			bestScore = score
-			donor = s
-			donorRem = rem
+	}
+
+	// Phase 2: Dispense next immutable bounded Keep-Alive chunk from virgin frontier [frontier .. totalBytes-1].
+	if e.acceptRanges && e.totalBytes > 0 && e.frontier < e.totalBytes && e.activeWorkers < connBudget {
+		sz := e.chunkSize
+		if sz < 64*1024 {
+			sz = 256 * 1024
+		}
+		st := e.frontier
+		en := minInt64(e.totalBytes-1, st+sz-1)
+		// Avoid leaving a tiny <64KB sliver at the very end of the file; absorb it cleanly into the last chunk.
+		if e.totalBytes-1-en > 0 && e.totalBytes-1-en < 64*1024 {
+			en = e.totalBytes - 1
+		}
+		e.frontier = en + 1
+		seg := &Segment{
+			id:     e.nextSegID,
+			start:  st,
+			status: "downloading",
+		}
+		e.nextSegID++
+		seg.current.Store(st)
+		seg.committed.Store(st)
+		seg.end.Store(en)
+		seg.lastDataMs.Store(nowMs)
+		e.segments = append(e.segments, seg)
+		e.activeWorkers++
+		return seg, false
+	}
+
+	// Phase 3 & 4 ONLY engage once the virgin frontier is 100% dispatched (Tail Sprint) and not rate-limited.
+	if !e.acceptRanges || e.totalBytes <= 0 || e.frontier < e.totalBytes || e.limiter.IsLimited() {
+		return nil, false
+	}
+
+	// Phase 3: Tail-Sprint IDM Dynamic In-Half Splitting (two-tier minSplit: 256KB >16MB left, 64KB in final 16MB sprint)
+	// Keeps ALL threads saturated right up to 100% without tearing down fast sockets that are <350ms from clean EOF!
+	if e.activeWorkers < connBudget && len(e.segments) < 1024 {
+		remTotal := maxInt64(0, e.totalBytes-e.downloadedBytes.Load())
+		minSplit := int64(64 * 1024)
+		minEta := 0.15
+		if remTotal > 16*1024*1024 {
+			minSplit = 256 * 1024
+			minEta = 0.35
+		}
+		var donor *Segment
+		var bestScore float64 = -1
+		var donorRem int64
+		for _, s := range e.segments {
+			if s.status != "downloading" || s.hedged {
+				continue
+			}
+			cur := s.current.Load()
+			en := s.end.Load()
+			rem := en - cur + 1
+			if rem < minSplit*2 {
+				continue
+			}
+			spd := s.speedBps.Load()
+			if spd > 0 {
+				etaSec := float64(rem) / float64(spd)
+				if etaSec < minEta {
+					continue
+				}
+			}
+			effSpd := float64(maxInt64(64*1024, spd))
+			score := float64(rem) / effSpd
+			if score > bestScore {
+				bestScore = score
+				donor = s
+				donorRem = rem
+			}
+		}
+		if donor != nil && donorRem >= minSplit*2 {
+			// Serialize against donor's consumeStream current advance via donor.boundMu so stolen boundary NEVER overlaps!
+			donor.boundMu.Lock()
+			cur := donor.current.Load()
+			oldEnd := donor.end.Load()
+			rem := oldEnd - cur + 1
+			var newStart int64
+			splitOk := false
+			if rem >= minSplit*2 {
+				newStart = cur + rem/2
+				donor.end.Store(newStart - 1)
+				splitOk = true
+			}
+			donor.boundMu.Unlock()
+			if splitOk {
+				newSeg := &Segment{
+					id:     e.nextSegID,
+					start:  newStart,
+					status: "downloading",
+				}
+				e.nextSegID++
+				newSeg.current.Store(newStart)
+				newSeg.committed.Store(newStart)
+				newSeg.end.Store(oldEnd)
+				newSeg.lastDataMs.Store(nowMs)
+				e.segments = append(e.segments, newSeg)
+				e.activeWorkers++
+				e.stealCount.Add(1)
+				return newSeg, false
+			}
 		}
 	}
 
-	if donor == nil || donorRem < minSplit*2 {
-		return nil
+	// Phase 4: Buffer-Then-CAS Hedged Tail Race for final sub-256KB stragglers (eliminates [57..1] tail drag!).
+	if e.activeHedges < 8 && e.activeWorkers < connBudget {
+		var victim *Segment
+		var worstScore float64 = -1
+		for _, s := range e.segments {
+			if s.status != "downloading" || s.hedged {
+				continue
+			}
+			cur := s.committed.Load()
+			if cur < s.start {
+				cur = s.start
+			}
+			en := s.end.Load()
+			rem := en - cur + 1
+			if rem <= 0 || rem > 256*1024 {
+				continue
+			}
+			idleMs := nowMs - s.lastDataMs.Load()
+			spd := s.speedBps.Load()
+			etaSec := float64(rem) / float64(maxInt64(32*1024, spd))
+			if idleMs >= 450 || etaSec >= 0.18 {
+				score := etaSec + float64(idleMs)/1000.0
+				if score > worstScore {
+					worstScore = score
+					victim = s
+				}
+			}
+		}
+		if victim != nil {
+			victim.hedged = true
+			e.activeHedges++
+			return victim, true
+		}
 	}
 
-	cur := donor.current.Load()
-	oldEnd := donor.end.Load()
-	rem := oldEnd - cur + 1
-	if rem < minSplit*2 {
-		return nil
-	}
-	newStart := cur + rem/2
-	if !donor.end.CompareAndSwap(oldEnd, newStart-1) {
-		return nil
-	}
-
-	newSeg := &Segment{
-		id:     e.nextSegID,
-		start:  newStart,
-		status: "downloading",
-	}
-	e.nextSegID++
-	newSeg.current.Store(newStart)
-	newSeg.committed.Store(newStart)
-	newSeg.end.Store(oldEnd)
-	newSeg.lastDataMs.Store(nowMs)
-	e.segments = append(e.segments, newSeg)
-	e.activeWorkers++
-	e.stealCount.Add(1)
-	return newSeg
+	return nil, false
 }
 
 func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, retryAfter time.Duration) {
@@ -1575,11 +1976,19 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 	if e.activeWorkers > 0 {
 		e.activeWorkers--
 	}
-	if e.ctx.Err() != nil {
+	// If a hedged racer already completed this segment cleanly, do NOT overwrite its completed status!
+	if seg.status == "completed" || seg.status == "completing" {
+		seg.speedBps.Store(0)
+		e.cond.Broadcast()
+		e.mu.Unlock()
+		return
+	}
+	if e.aborted || e.ctx.Err() != nil {
 		if seg.status == "downloading" {
 			seg.status = "pending"
 		}
 		seg.speedBps.Store(0)
+		e.cond.Broadcast()
 		e.mu.Unlock()
 		return
 	}
@@ -1592,6 +2001,10 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 		seg.speedBps.Store(0)
 		seg.retries = 0
 		seg.slowTicks = 0
+		if len(e.segments) > 64 {
+			e.compactCompletedSegmentsLocked()
+		}
+		e.cond.Broadcast()
 		e.mu.Unlock()
 		return
 	}
@@ -1599,12 +2012,13 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 		err = errors.New("segment ended with uncommitted bytes")
 	}
 
-	// Failure path: rewind uncommitted bytes and decide retry vs fatal.
+	// Failure path: track retries, set non-blocking per-segment retryAfterMs so workers stay busy on other chunks!
 	seg.speedBps.Store(0)
 	seg.retries++
+	nowMs := time.Now().UnixMilli()
 	isRateLimit := statusCode == 429 || statusCode == 503
 	if isRateLimit {
-		e.lastCongestionMs = time.Now().UnixMilli()
+		e.lastCongestionMs = nowMs
 		floor := minInt(8, e.targetConns)
 		if floor < 1 {
 			floor = 1
@@ -1613,7 +2027,7 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 		if retryAfter <= 0 {
 			retryAfter = time.Second
 		}
-		until := time.Now().Add(retryAfter).UnixMilli()
+		until := nowMs + retryAfter.Milliseconds()
 		if until > e.rateLimitUntilMs {
 			e.rateLimitUntilMs = until
 		}
@@ -1638,28 +2052,40 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 			e.fatalStatusCode = statusCode
 		}
 		seg.status = "error"
+		e.aborted = true
+		e.cond.Broadcast()
 		e.mu.Unlock()
 		e.cancelCtx()
 		return
 	}
 
-	seg.status = "pending"
-	e.mu.Unlock()
-
 	backoff := retryAfter
 	if backoff <= 0 {
 		backoff = time.Duration(minInt(2000, 150*seg.retries)) * time.Millisecond
 	}
-	t := time.NewTimer(backoff)
-	select {
-	case <-e.ctx.Done():
-		t.Stop()
-	case <-t.C:
-	}
+	seg.retryAfterMs = nowMs + backoff.Milliseconds()
+	seg.status = "pending"
+	e.cond.Broadcast()
+	e.mu.Unlock()
+
+	// Schedule exact wake-up when retry cooldown expires so sleeping workers wake immediately.
+	e.scheduleWakeAfter(backoff + 5*time.Millisecond)
 }
 
 func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 	stopCh := make(chan struct{})
+	checkpointCh := make(chan struct{}, 1)
+	var cpWg sync.WaitGroup
+	cpWg.Add(1)
+	go func() {
+		defer cpWg.Done()
+		for range checkpointCh {
+			if e.ctx.Err() != nil {
+				return
+			}
+			e.saveJournal(true, false)
+		}
+	}()
 	var twg sync.WaitGroup
 	twg.Add(1)
 	go func() {
@@ -1746,11 +2172,6 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 							continue
 						}
 						idleMs := nowMs - s.lastDataMs.Load()
-						en := s.end.Load()
-						rem := int64(1)
-						if en >= 0 {
-							rem = en - s.current.Load() + 1
-						}
 						// Faster recovery in final tail sprint (<= 16MB left and >= 90% done): recycle silent straggler after 2.2s,
 						// while keeping calm 6.0s Wi-Fi-safe tolerance during main body transfer.
 						inFinalTail := e.totalBytes > 0 && (float64(curBytes)/float64(e.totalBytes) >= 0.90) && ((e.totalBytes - curBytes) <= 16*1024*1024)
@@ -1758,7 +2179,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 						if inFinalTail {
 							stallThresholdMs = 2200
 						}
-						if idleMs > stallThresholdMs && rem > 0 && s.cancelFn != nil {
+						if idleMs > stallThresholdMs && s.cancelFn != nil {
 							s.lastDataMs.Store(nowMs)
 							e.recycleCount.Add(1)
 							s.cancelFn()
@@ -1768,12 +2189,17 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 						s.bytesWin.Store(0)
 					}
 				}
-				// AIMD recovery (+2 connections every 5s of clean streaming)
+				// AIMD recovery (+2 connections every 5s of clean streaming) & wake idle tail racers.
 				if e.effectiveConns < e.targetConns && nowMs >= e.rateLimitUntilMs {
 					if nowMs-e.lastCongestionMs >= 5000 && nowMs-e.lastAimdStepMs >= 5000 {
 						e.lastAimdStepMs = nowMs
 						e.effectiveConns = minInt(e.targetConns, e.effectiveConns+2)
 					}
+				}
+				activeNow := e.activeWorkers + e.activeHedges
+				// Periodically wake cond so tail-hedge idleMs/ETA thresholds or AIMD increases trigger promptly.
+				if e.activeWorkers < minInt(e.effectiveConns, e.admittedConns) && e.hasUnfinishedWorkLocked() {
+					e.cond.Broadcast()
 				}
 				e.mu.Unlock()
 
@@ -1789,15 +2215,21 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 					ElapsedMs:          elapsed,
 					StealCount:         e.stealCount.Load(),
 					RecycleCount:       e.recycleCount.Load(),
+					ActiveWorkers:      activeNow,
+					ReusedConns:        e.reusedConns.Load(),
+					HedgeWins:          e.hedgeWins.Load(),
 					CdnIPs:             e.dialer.getRecordedIPs(),
 					Protocol:           e.protocol,
 					Segments:           segs,
 					SegmentsSummarized: summarized,
 				})
 
-				// Persist .hyper.json every 2.5 seconds (10 ticks) WITH target file sync so journal never leads durable disk data.
-				if tickCount%10 == 0 {
-					e.saveJournal(true, false)
+				// Trigger async non-blocking durable journal checkpoint every 4s (16 ticks) so f.Sync never stalls the watchdog.
+				if tickCount%16 == 0 {
+					select {
+					case checkpointCh <- struct{}{}:
+					default:
+					}
 				}
 
 				lastTime = now
@@ -1808,6 +2240,8 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 	return func() {
 		close(stopCh)
 		twg.Wait()
+		close(checkpointCh)
+		cpWg.Wait()
 	}
 }
 
@@ -1886,8 +2320,8 @@ func (e *TurboEngine) Run() int {
 			cancel0 = nil
 		}
 		resp0 = nil
-		// Check if already 100% completed on disk!
-		allDone := len(e.segments) > 0
+		// Check if already 100% completed on disk (including zero remaining virgin frontier)!
+		allDone := len(e.segments) > 0 && (!e.acceptRanges || e.totalBytes <= 0 || e.frontier >= e.totalBytes)
 		for _, s := range e.segments {
 			if s.status != "completed" {
 				allDone = false
@@ -1918,7 +2352,7 @@ func (e *TurboEngine) Run() int {
 		}
 		e.file = f
 	} else {
-		e.initFreshSegments()
+		e.initFreshSegments(wireEnd0)
 		var f *os.File
 		var ferr error
 		if explicitPath {
@@ -1985,9 +2419,39 @@ func (e *TurboEngine) Run() int {
 
 	stopTelemetry := e.startTelemetryAndWatchdog()
 
-	// Launch Worker #0 with ALREADY-OPEN Conn #1 (if fresh), and Workers #1..(N-1) immediately in parallel!
-	numWorkers := e.effectiveConns
-	if numWorkers > len(e.segments) && !e.acceptRanges {
+	// Paced Wave Admission: launch first 16 threads immediately (zero Wi-Fi SYN collision!),
+	// then admit +16 every 50ms up to full targetConns (64 threads in 150ms, 128 threads in 350ms).
+	waveStop := make(chan struct{})
+	var waveWg sync.WaitGroup
+	if e.acceptRanges && e.targetConns > e.admittedConns {
+		waveWg.Add(1)
+		go func() {
+			defer waveWg.Done()
+			ticker := time.NewTicker(50 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-waveStop:
+					return
+				case <-e.ctx.Done():
+					return
+				case <-ticker.C:
+					e.mu.Lock()
+					e.admittedConns = minInt(e.targetConns, e.admittedConns+16)
+					done := e.admittedConns >= e.targetConns
+					e.cond.Broadcast()
+					e.mu.Unlock()
+					if done {
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	// Launch Worker #0 with ALREADY-OPEN bounded Conn #1 (if fresh), and Workers #1..(N-1) ready on sync.Cond!
+	numWorkers := e.targetConns
+	if !e.acceptRanges {
 		numWorkers = 1
 	}
 	if numWorkers < 1 {
@@ -2014,6 +2478,8 @@ func (e *TurboEngine) Run() int {
 	}
 
 	e.wg.Wait()
+	close(waveStop)
+	waveWg.Wait()
 	stopTelemetry()
 	e.closeTransports()
 
@@ -2079,14 +2545,28 @@ func (e *TurboEngine) Run() int {
 		return 1
 	}
 
-	// Verify all segments completed cleanly.
-	allCompleted := len(e.segments) > 0
+	// Verify full contiguous byte coverage across all segments and exhausted frontier!
+	e.mu.Lock()
+	e.compactCompletedSegmentsLocked()
+	allCompleted := len(e.segments) > 0 && (!e.acceptRanges || e.totalBytes <= 0 || e.frontier >= e.totalBytes)
+	var coveredCursor int64 = 0
 	for _, s := range e.segments {
 		if s.status != "completed" {
 			allCompleted = false
 			break
 		}
+		if e.totalBytes > 0 {
+			if s.start != coveredCursor || s.committed.Load() <= s.end.Load() {
+				allCompleted = false
+				break
+			}
+			coveredCursor = s.end.Load() + 1
+		}
 	}
+	if allCompleted && e.totalBytes > 0 && coveredCursor != e.totalBytes {
+		allCompleted = false
+	}
+	e.mu.Unlock()
 	if !allCompleted {
 		e.saveJournal(true, false)
 		if f != nil {
@@ -2154,6 +2634,8 @@ func (e *TurboEngine) Run() int {
 		ElapsedMs:          totalElapsed,
 		StealCount:         e.stealCount.Load(),
 		RecycleCount:       e.recycleCount.Load(),
+		ReusedConns:        e.reusedConns.Load(),
+		HedgeWins:          e.hedgeWins.Load(),
 		CdnIPs:             e.dialer.getRecordedIPs(),
 		Segments:           segs,
 		SegmentsSummarized: summarized,
@@ -2239,13 +2721,13 @@ func main() {
 						eng.mu.Lock()
 						eng.pausedRequested = true
 						eng.mu.Unlock()
-						eng.cancelCtx()
+						eng.signalAbort()
 						return
 					case "cancel":
 						eng.mu.Lock()
 						eng.canceledRequested = true
 						eng.mu.Unlock()
-						eng.cancelCtx()
+						eng.signalAbort()
 						return
 					}
 				}
@@ -2257,7 +2739,7 @@ func main() {
 					eng.pausedRequested = true
 				}
 				eng.mu.Unlock()
-				eng.cancelCtx()
+				eng.signalAbort()
 				return
 			}
 		}

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -121,12 +122,14 @@ type dnsCacheEntry struct {
 }
 
 type safeDialer struct {
-	enforceSafe   bool
-	mu            sync.Mutex
-	cache         map[string]dnsCacheEntry
-	seenIPs       map[string]struct{}
-	ipv6FailedAt  time.Time
-	baseDialer    *net.Dialer
+	enforceSafe  bool
+	mu           sync.Mutex
+	cache        map[string]dnsCacheEntry
+	seenIPs      map[string]struct{}
+	badUntil     map[string]time.Time
+	ipv6FailedAt time.Time
+	dialSeq      atomic.Uint64
+	baseDialer   *net.Dialer
 }
 
 func newSafeDialer(enforceSafe bool) *safeDialer {
@@ -134,12 +137,23 @@ func newSafeDialer(enforceSafe bool) *safeDialer {
 		enforceSafe: enforceSafe,
 		cache:       make(map[string]dnsCacheEntry),
 		seenIPs:     make(map[string]struct{}),
+		badUntil:    make(map[string]time.Time),
 		baseDialer: &net.Dialer{
 			Timeout:   12 * time.Second,
 			KeepAlive: 20 * time.Second,
 			DualStack: true,
 		},
 	}
+}
+
+// reportBadIP temporarily quarantines a stalling/failing CDN edge IP so subsequent dials route to healthy edges.
+func (d *safeDialer) reportBadIP(ip string) {
+	if ip == "" {
+		return
+	}
+	d.mu.Lock()
+	d.badUntil[ip] = time.Now().Add(15 * time.Second)
+	d.mu.Unlock()
 }
 
 func (d *safeDialer) getRecordedIPs() []string {
@@ -243,19 +257,36 @@ func (d *safeDialer) DialContext(ctx context.Context, network, addr string) (net
 				d.seenIPs[ip.String()] = struct{}{}
 			}
 			d.mu.Unlock()
-		} else if ip.To4() == nil {
+		} else if !errors.Is(err, context.Canceled) && c.Err() == nil {
+			// Only quarantine real dial failures, never Happy Eyeballs race cancellations!
 			d.mu.Lock()
-			d.ipv6FailedAt = time.Now()
+			if ip.To4() == nil {
+				d.ipv6FailedAt = time.Now()
+			}
+			d.badUntil[ip.String()] = time.Now().Add(15 * time.Second)
 			d.mu.Unlock()
 		}
 		return conn, err
 	}
 
-	// Filter out IPv6 temporarily if local network has no IPv6 route (avoids 150ms Happy Eyeballs penalty).
+	// Filter out unreachable IPv6 (60s cache) and temporarily quarantined failing edge IPs (15s cache).
+	now := time.Now()
 	d.mu.Lock()
-	skipV6 := !d.ipv6FailedAt.IsZero() && time.Since(d.ipv6FailedAt) < 60*time.Second
+	skipV6 := !d.ipv6FailedAt.IsZero() && now.Sub(d.ipv6FailedAt) < 60*time.Second
+	var healthy []net.IP
+	for _, ip := range ips {
+		if skipV6 && ip.To4() == nil {
+			continue
+		}
+		if until, bad := d.badUntil[ip.String()]; bad && now.Before(until) {
+			continue
+		}
+		healthy = append(healthy, ip)
+	}
 	d.mu.Unlock()
-	if skipV6 {
+	if len(healthy) > 0 {
+		ips = healthy
+	} else if skipV6 {
 		var v4Only []net.IP
 		for _, ip := range ips {
 			if ip.To4() != nil {
@@ -267,22 +298,26 @@ func (d *safeDialer) DialContext(ctx context.Context, network, addr string) (net
 		}
 	}
 
-	// Single IP or single family: sequential dial across candidates.
+	// Single IP: dial directly.
 	if len(ips) == 1 {
 		return dialOne(ctx, ips[0])
 	}
 
-	// Pick first IPv4 and first IPv6 if both exist for Happy Eyeballs 150ms staggered race.
-	var primary, fallback net.IP
-	primary = ips[0]
-	for _, cand := range ips[1:] {
+	// Multi-IP Bounded Edge Rotation: fan out parallel workers across ALL vetted CDN edge IPs
+	// instead of hammering ips[0], while preserving Happy Eyeballs 150ms fallback to an alternate IP/family.
+	seq := d.dialSeq.Add(1) - 1
+	startIdx := int(seq % uint64(len(ips)))
+	primary := ips[startIdx]
+	var fallback net.IP
+	for off := 1; off < len(ips); off++ {
+		cand := ips[(startIdx+off)%len(ips)]
 		if (cand.To4() == nil) != (primary.To4() == nil) {
 			fallback = cand
 			break
 		}
 	}
 	if fallback == nil {
-		fallback = ips[1]
+		fallback = ips[(startIdx+1)%len(ips)]
 	}
 
 	type dialRes struct {

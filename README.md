@@ -2,7 +2,7 @@
   <img src="assets/duytai-logo-256.png" width="128" height="128" alt="Duytai Downloader Logo" />
 </p>
 
-<h1 align="center">Duytai Downloader (v7.8.0)</h1>
+<h1 align="center">Duytai Downloader (v7.9.0)</h1>
 
 <p align="center">
   <b>Động cơ tăng tốc tải xuống đa nền tảng — Kiến trúc Hybrid Native có Chữ Ký Số (Code Signing) cho Windows, macOS & Android</b>
@@ -12,7 +12,7 @@
 
 ## ⚙️ Cấu Hình Hệ Thống & Thông Số Kỹ Thuật Theo Từng Nền Tảng
 
-Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.8.0**:
+Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.0**:
 
 | Thông Số Cấu Hình | **Windows (Desktop 64-Bit)** | **macOS (Universal App)** | **Android (Mobile Native)** |
 | :--- | :--- | :--- | :--- |
@@ -30,7 +30,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 
 ---
 
-## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.8.0)
+## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.0)
 
 1. **Wave-0 Parallel Segment & Dynamic Work-Stealing**:
    - Chia tệp thành tối đa **64 hoặc 128 phân đoạn** ngay sau bước `HEAD` / `Range: bytes=0-0`.

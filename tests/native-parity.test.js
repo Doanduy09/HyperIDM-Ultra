@@ -451,4 +451,73 @@ test('Gate 5 hardening: concurrent native jobs never clobber, foreign journal is
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test('v7.9.0 HyperSaturation: HTTP/1.1 Keep-Alive reuse > 0, Buffer-Then-CAS Hedged Tail Race defeats straggler with exact SHA-256', async () => {
+  const prevDisable = process.env.DUYTAI_DISABLE_NATIVE;
+  delete process.env.DUYTAI_DISABLE_NATIVE;
+
+  const dir = makeTempDir('duytai-v79-hyper-');
+  const payload = makePayload(3 * 1024 * 1024); // 3 MB -> 1 MB initial + frontier chunks -> warm Keep-Alive reuse + tail hedge!
+  const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+  // Deliberately stall the VERY FIRST request touching the final 128 KB for 3000ms,
+  // while answering any hedged retry immediately so Buffer-Then-CAS Hedged Tail Race wins!
+  let stalledLastOnce = false;
+  const timers = [];
+  const srv = await startTestServer(payload, {
+    onRequest(req, res) {
+      const r = req.headers.range || '';
+      if (r.startsWith('bytes=')) {
+        const [a, b] = r.slice(6).split('-');
+        const start = parseInt(a, 10) || 0;
+        const end = b ? Math.min(payload.length - 1, parseInt(b, 10)) : payload.length - 1;
+        const len = end - start + 1;
+        if (!stalledLastOnce && end === payload.length - 1 && len <= 256 * 1024) {
+          stalledLastOnce = true;
+          const slice = payload.subarray(start, end + 1);
+          res.writeHead(206, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+            'Content-Length': slice.length,
+            'Accept-Ranges': 'bytes',
+            ETag: '"hyper-v79"'
+          });
+          // Send headers immediately, then stall body for 3000ms so hedge racer beats primary!
+          const t = setTimeout(() => {
+            if (!res.destroyed) res.end(slice);
+          }, 3000);
+          timers.push(t);
+          return true;
+        }
+      }
+      return false;
+    }
+  });
+
+  try {
+    const t0 = Date.now();
+    const job = new DownloadJob({
+      url: srv.url,
+      saveDir: dir,
+      fileName: 'hyper.bin',
+      maxConnections: 8
+    });
+    assert.equal(await (job.start(), waitForTerminal(job, 15000)), 'completed');
+    const elapsedMs = Date.now() - t0;
+    const dto = job.toJSON();
+
+    assert.match(job.serverHeader || '', /Native Turbo/i);
+    assert.ok((dto.reusedConns || 0) >= 2, `Expected HTTP/1.1 Keep-Alive reusedConns >= 2, got ${dto.reusedConns}`);
+    if (stalledLastOnce) {
+      assert.ok(elapsedMs < 2500, `Expected hedged tail race to beat 3000ms straggler, took ${elapsedMs}ms (hedgeWins=${dto.hedgeWins})`);
+      assert.ok((dto.hedgeWins || 0) >= 1, `Expected hedgeWins >= 1, got ${dto.hedgeWins}`);
+    }
+    assert.equal(crypto.createHash('sha256').update(await fsp.readFile(job.filePath)).digest('hex'), expectedSha);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    if (prevDisable !== undefined) process.env.DUYTAI_DISABLE_NATIVE = prevDisable;
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
 // [/VERIFIED-GOLDEN]

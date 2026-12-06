@@ -226,7 +226,7 @@ jobs:
           - **macOS Universal (Apple Silicon M1–M4 + Intel)**: \`Duytai-macOS-Universal.dmg\` (Hardened Runtime + Core Bundle + Clipboard Batch + CLI)
           - **Android 8.0+ (SDK 35)**: \`Duytai-Android.apk\` (V1–V4 Signed Release APK)
           - **Browser Integration (Chrome / Edge / Cốc Cốc / Brave / Firefox)**: \`Duytai-Browser-Extension.zip\` (Manifest V3 v${PKG_VER})
-          - **v${PKG_VER} Highlights**: Hybrid Dual-Engine Upgrade — Native Go HTTP/2 Data-Plane (\`duytai-turbo\` with zero-startup-tax Conn #1, Windows TCP Auto-Tuning, \`FSCTL_SET_SPARSE\`, 1MB coalesced \`WriteAt\`, cross-engine \`.hyper.json\` resume & live SpeedLimiter IPC) + Upgraded Pure-JS Fallback Engine (off-main-thread \`worker_threads\` ProgressiveHasher, dual-guarded Tail Zone, ETA-gated non-destructive Work-Stealing, Wi-Fi-safe 6s/2.2s stall watchdog, frozen \`wireEnd\` teardown, async IPv4/IPv6 SSRF-safe DNS pool), \`SHA256SUMS.txt\` verified.
+          - **v${PKG_VER} Highlights**: HyperSaturation Engine — Bounded Keep-Alive Frontier Work-Queue with exact \`io.EOF\` HTTP/1.1 warm socket reuse (200+ warm reuses per download), Multi-IP CDN Edge Rotation & Quarantine, Paced Wave Admission (zero Wi-Fi SYN flood), HTTP/2 Dual-Stream Multiplexing, \`sync.Cond\` zero-idle worker fleet, Tail-Sprint In-Half Dynamic Splitting + Buffer-Then-CAS Hedged Tail Racing, Async Snapshot-First Durable Checkpoints, and symmetric Option 1 Pure-JS fallback upgrades, \`SHA256SUMS.txt\` verified.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

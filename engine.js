@@ -584,6 +584,10 @@ class DownloadJob extends EventEmitter {
     this._nativeTurboDonePromise = null;
     this._nativeStopLock = null;
     this._nativeLimitBps = 0;
+    this._nativeActiveWorkers = 0;
+    this._reusedConns = 0;
+    this._admittedConnections = this.maxConnections;
+    this._waveTimer = null;
   }
 
   toJSON() {
@@ -626,6 +630,9 @@ class DownloadJob extends EventEmitter {
       lastTryTime: this.lastTryTime || '',
       stealCount: this.stealCount,
       recycleCount: this.recycleCount,
+      activeWorkers: this._nativeTurboProc ? this._nativeActiveWorkers : this.activeWorkers.size,
+      reusedConns: this._reusedConns || 0,
+      hedgeWins: this.hedgeWins || 0,
       speedHistory: this.speedHistory.slice(-40),
       segmentsSummarized,
       segments: displaySegs.map(s => ({
@@ -876,6 +883,7 @@ class DownloadJob extends EventEmitter {
       this._lastTickTime = Date.now();
       this._lastTickBytes = this.downloadedBytes;
 
+      this._startPacedWaveAdmission();
       this._startTelemetryLoop();
       this._scheduleWorkers();
       this.emit('update', this.toJSON());
@@ -1085,6 +1093,9 @@ class DownloadJob extends EventEmitter {
           this.etaSeconds = typeof ev.etaSeconds === 'number' ? ev.etaSeconds : null;
           if (typeof ev.stealCount === 'number') this.stealCount = ev.stealCount;
           if (typeof ev.recycleCount === 'number') this.recycleCount = ev.recycleCount;
+          if (typeof ev.activeWorkers === 'number') this._nativeActiveWorkers = ev.activeWorkers;
+          if (typeof ev.reusedConns === 'number') this._reusedConns = ev.reusedConns;
+          if (typeof ev.hedgeWins === 'number') this.hedgeWins = ev.hedgeWins;
           if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
           if (Array.isArray(ev.segments)) this.segments = ev.segments;
           this.speedHistory.push({ t: Date.now(), speedBps: this.currentSpeedBps });
@@ -1200,6 +1211,9 @@ class DownloadJob extends EventEmitter {
           }
           if (typeof ev.stealCount === 'number') this.stealCount = ev.stealCount;
           if (typeof ev.recycleCount === 'number') this.recycleCount = ev.recycleCount;
+          if (typeof ev.reusedConns === 'number') this._reusedConns = ev.reusedConns;
+          if (typeof ev.hedgeWins === 'number') this.hedgeWins = ev.hedgeWins;
+          this._nativeActiveWorkers = 0;
           if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
           if (Array.isArray(ev.segments) && ev.segments.length > 0) this.segments = ev.segments;
 
@@ -2642,6 +2656,35 @@ class DownloadJob extends EventEmitter {
     }
 
     this._firstPendingIdx = 0;
+    // Option 1 Bounded Keep-Alive Work-Queue for >= 16MB files:
+    // Workers finish bounded chunks to exact EOF -> reuse warm Keep-Alive TLS sockets (0ms handshake) & naturally balance fast/slow pipes!
+    if (this.totalBytes >= 16 * 1024 * 1024 && this._targetMaxConnections > 1) {
+      const targetCap = this._targetMaxConnections || this.maxConnections;
+      const fair = Math.floor(this.totalBytes / (targetCap * 4));
+      const minB = this.totalBytes >= 256 * 1024 * 1024 ? (2 * 1024 * 1024) : (1024 * 1024);
+      const maxB = this.totalBytes >= 1024 * 1024 * 1024 ? (8 * 1024 * 1024) : (4 * 1024 * 1024);
+      const rawChunk = Math.max(minB, Math.min(maxB, fair));
+      const boundedChunk = Math.max(rawChunk, Math.ceil(this.totalBytes / 256));
+      const numChunks = Math.max(1, Math.ceil(this.totalBytes / boundedChunk));
+      for (let i = 0; i < numChunks; i++) {
+        const start = i * boundedChunk;
+        const end = Math.min(this.totalBytes - 1, (i + 1) * boundedChunk - 1);
+        this.segments.push({
+          id: i,
+          start,
+          current: start,
+          committed: start,
+          end,
+          status: 'pending',
+          speedBps: 0,
+          ip: '',
+          retries: 0,
+          bytesInWindow: 0
+        });
+      }
+      return;
+    }
+
     let splitMin = this._minSplitSize;
     if (this.totalBytes < 4 * 1024 * 1024) splitMin = 128 * 1024;
     else if (this.totalBytes < 16 * 1024 * 1024) splitMin = 256 * 1024;
@@ -2717,6 +2760,34 @@ class DownloadJob extends EventEmitter {
     return true;
   }
 
+  _startPacedWaveAdmission() {
+    if (this._waveTimer) {
+      clearInterval(this._waveTimer);
+      this._waveTimer = null;
+    }
+    const targetCap = this._targetMaxConnections || this.maxConnections;
+    if (!this.acceptRanges || targetCap <= 16) {
+      this._admittedConnections = targetCap;
+      return;
+    }
+    this._admittedConnections = 16;
+    this._waveTimer = setInterval(() => {
+      if (this.status !== 'downloading') {
+        clearInterval(this._waveTimer);
+        this._waveTimer = null;
+        return;
+      }
+      const cap = this._targetMaxConnections || this.maxConnections;
+      this._admittedConnections = Math.min(cap, (this._admittedConnections || 16) + 16);
+      this._scheduleWorkers();
+      if (this._admittedConnections >= cap) {
+        clearInterval(this._waveTimer);
+        this._waveTimer = null;
+      }
+    }, 50);
+    this._waveTimer.unref?.();
+  }
+
   _scheduleWorkers() {
     if (this.status !== 'downloading') return;
 
@@ -2731,9 +2802,10 @@ class DownloadJob extends EventEmitter {
       return;
     }
 
-    const connLimit = this.effectiveMaxConnections || this.maxConnections;
+    const rawLimit = this.effectiveMaxConnections || this.maxConnections;
+    const connLimit = Math.max(1, Math.min(rawLimit, this._admittedConnections || rawLimit));
     let spawnedThisWave = 0;
-    const waveBatch = 64;
+    const waveBatch = 32;
     let hasMorePending = false;
 
     for (const seg of this.segments) {
@@ -3655,6 +3727,10 @@ class DownloadJob extends EventEmitter {
       clearInterval(this._stateTimer);
       this._stateTimer = null;
     }
+    if (this._waveTimer) {
+      clearInterval(this._waveTimer);
+      this._waveTimer = null;
+    }
     if (this._rateLimitTimer) {
       clearTimeout(this._rateLimitTimer);
       this._rateLimitTimer = null;
@@ -3832,6 +3908,14 @@ class DownloadJob extends EventEmitter {
           })
         };
         const jsonStr = this.segments.length > 128 ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
+        // Sync payload file AFTER snapshotting committed offsets; abort journal publish if payload sync fails!
+        if (this.fileHandle) {
+          try {
+            await this.fileHandle.datasync();
+          } catch {
+            return;
+          }
+        }
         const tmpPath = `${this.stateFilePath}.tmp`;
         try {
           await fsp.writeFile(tmpPath, jsonStr, 'utf8');
@@ -3865,17 +3949,49 @@ class DownloadJob extends EventEmitter {
         const data = JSON.parse(raw);
         if (!Array.isArray(data.segments) || data.segments.length === 0) continue;
         if (data.acceptRanges === false) return false;
+        if (data.id && this.id && data.id !== this.id) {
+          const sameUrl = (data.url && (data.url === this.url || data.url === this.finalUrl)) ||
+            (data.finalUrl && (data.finalUrl === this.url || data.finalUrl === this.finalUrl));
+          if (!sameUrl) continue;
+        }
         if (this.totalBytes > 0 && data.totalBytes !== this.totalBytes) return false;
         if (this.totalBytes <= 0 && data.totalBytes > 0) this.totalBytes = data.totalBytes;
         if (data.probeTotalBytes > 0) this.probeTotalBytes = data.probeTotalBytes;
         if (this.etag && data.etag && data.etag !== this.etag) return false;
         if (this.lastModified && data.lastModified && data.lastModified !== this.lastModified) return false;
 
+        // Strict symmetric geometry check matching Go Native (unique IDs, contiguous [0..totalBytes-1], committed <= fileSize)
+        const fileStat = await fsp.stat(this.filePath).catch(() => null);
+        if (!fileStat) return false;
+        const sortedSegs = data.segments.slice().sort((a, b) => a.start - b.start);
+        const seenIds = new Set();
+        let cursor = 0;
+        let geomOk = true;
+        for (const s of sortedSegs) {
+          if (typeof s.id !== 'number' || seenIds.has(s.id)) { geomOk = false; break; }
+          seenIds.add(s.id);
+          if (typeof s.start !== 'number' || typeof s.end !== 'number' || s.start !== cursor || s.end < s.start) {
+            geomOk = false;
+            break;
+          }
+          const resumeCur = typeof s.committed === 'number'
+            ? Math.max(s.start, Math.min(s.current, s.committed))
+            : s.current;
+          if (!Number.isFinite(resumeCur) || resumeCur < s.start || resumeCur > s.end + 1 || resumeCur > fileStat.size) {
+            geomOk = false;
+            break;
+          }
+          cursor = s.end + 1;
+        }
+        if (!geomOk || (this.totalBytes > 0 && cursor !== this.totalBytes)) continue;
+
         if (!this.etag && data.etag) this.etag = data.etag;
         if (!this.lastModified && data.lastModified) this.lastModified = data.lastModified;
         if (typeof data.acceptRanges === 'boolean') this.acceptRanges = data.acceptRanges;
 
-        this.segments = data.segments.map(s => {
+        let maxSegId = 0;
+        this.segments = sortedSegs.map(s => {
+          if (s.id > maxSegId) maxSegId = s.id;
           const resumeCur = typeof s.committed === 'number'
             ? Math.max(s.start, Math.min(s.current, s.committed))
             : s.current;
@@ -3892,6 +4008,7 @@ class DownloadJob extends EventEmitter {
             bytesInWindow: 0
           };
         });
+        this._nextSegId = maxSegId + 1;
         this.downloadedBytes = this.segments.reduce((acc, s) => acc + Math.max(0, s.current - s.start), 0);
         this._journalLoaded = true;
         return true;
