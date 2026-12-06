@@ -101,6 +101,10 @@ const targets = [
       return replaceChecked(out, /(Duytai Core v)[0-9.]+/g, `$1${version}`, 'README Core version');
     },
   },
+  {
+    rel: 'native/duytai-turbo/main.go',
+    apply: (s) => replaceChecked(s, /(turboAppVersion\s*=\s*")[^"]+(")/, `$1${version}$2`, 'native/duytai-turbo turboAppVersion'),
+  },
 ];
 
 let drifted = [];

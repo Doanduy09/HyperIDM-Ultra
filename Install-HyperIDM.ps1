@@ -43,7 +43,7 @@ try {
         }
     }
 } catch {}
-Stop-Process -Name "Duytai", "HyperIDM" -Force -ErrorAction SilentlyContinue
+Stop-Process -Name "Duytai", "HyperIDM", "duytai-turbo" -Force -ErrorAction SilentlyContinue
 try {
     $normInstEsc = [Regex]::Escape($installDir.TrimEnd('\'))
     Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
@@ -54,7 +54,7 @@ Start-Sleep -Milliseconds 300
 
 Write-Host "[2/6] Copying Duytai 64-bit engine, Native Host & Browser Extension..." -ForegroundColor Yellow
 if ($sourceDir.TrimEnd('\') -ne $installDir.TrimEnd('\')) {
-    foreach ($f in @("package.json", "engine.js", "server.js", "idm-features.js", "clipboard-batch.js", "cli.js", "duytai-native-host.js", "HyperIDM.cs", "app.manifest", "Install-HyperIDM.ps1")) {
+    foreach ($f in @("package.json", "engine.js", "server.js", "idm-features.js", "hash-worker.js", "clipboard-batch.js", "cli.js", "duytai-native-host.js", "HyperIDM.cs", "app.manifest", "Install-HyperIDM.ps1")) {
         if (Test-Path "$sourceDir\$f") {
             Copy-Item -Path "$sourceDir\$f" -Destination "$installDir\$f" -Force
         }
@@ -146,6 +146,10 @@ if (-not $ffmpegLocal) {
 }
 if ($ffmpegLocal -and -not (Test-Path "$binDir\ffmpeg.exe")) {
     Copy-Item -Path $ffmpegLocal.FullName -Destination "$binDir\ffmpeg.exe" -Force
+}
+
+if (($sourceDir.TrimEnd('\') -ne $installDir.TrimEnd('\')) -and (Test-Path "$sourceDir\bin\duytai-turbo.exe")) {
+    Copy-Item -Path "$sourceDir\bin\duytai-turbo.exe" -Destination "$binDir\duytai-turbo.exe" -Force
 }
 
 Write-Host "[3/6] Preparing Native 64-Bit Windows Executable (Duytai.exe)..." -ForegroundColor Yellow
@@ -251,7 +255,7 @@ try {
         }
     }
 } catch {}
-Stop-Process -Name "Duytai", "HyperIDM" -Force
+Stop-Process -Name "Duytai", "HyperIDM", "duytai-turbo" -Force
 $normInstEsc = [Regex]::Escape($installDir.TrimEnd('\'))
 Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
     Where-Object { $_.CommandLine -and ($_.CommandLine -match $normInstEsc) } |
@@ -295,7 +299,7 @@ $psFullExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershe
 $uninstKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Duytai"
 New-Item -Path $uninstKey -Force | Out-Null
 Set-ItemProperty -Path $uninstKey -Name "DisplayName" -Value "Duytai 64-Bit — Trình Tăng Tốc Tải Xuống" -Force
-Set-ItemProperty -Path $uninstKey -Name "DisplayVersion" -Value "7.7.1" -Force
+Set-ItemProperty -Path $uninstKey -Name "DisplayVersion" -Value "7.8.0" -Force
 Set-ItemProperty -Path $uninstKey -Name "Publisher" -Value "DOANDUY Software" -Force
 Set-ItemProperty -Path $uninstKey -Name "InstallLocation" -Value $installDir -Force
 Set-ItemProperty -Path $uninstKey -Name "DisplayIcon" -Value "$installDir\Duytai.exe" -Force

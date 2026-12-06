@@ -22,6 +22,9 @@ const fsp = fs.promises;
 const path = require('path');
 const https = require('https');
 const crypto = require('crypto');
+let WorkerCtor = null;
+try { WorkerCtor = require('worker_threads').Worker; } catch {}
+const HASH_WORKER_PATH = path.join(__dirname, 'hash-worker.js');
 
 // ───────────────────────── 1. Auto-Category (Full IDM + Universal Format Matrix) ─────────────────────────
 const CATEGORIES = {
@@ -191,13 +194,85 @@ class ProgressiveHasher {
     this._busy = null;
     this._timer = null;
     this._finalized = false;
+    this._gen = 1;
+    this._msgId = 0;
+    this._worker = null;
+    this._workerPending = new Map();
+    this._useWorker = Boolean(WorkerCtor && fs.existsSync(HASH_WORKER_PATH));
+  }
+
+  _ensureWorker() {
+    if (!this._useWorker) return null;
+    if (this._worker) return this._worker;
+    try {
+      const w = new WorkerCtor(HASH_WORKER_PATH);
+      w.unref?.();
+      w.on('message', (msg) => {
+        if (!msg || typeof msg.id !== 'number') return;
+        const entry = this._workerPending.get(msg.id);
+        if (!entry) return;
+        this._workerPending.delete(msg.id);
+        if (msg.ok) entry.resolve(msg);
+        else entry.reject(new Error(msg.error || 'Hash worker error'));
+      });
+      const failAll = (err) => {
+        if (this._worker !== w) return;
+        this._worker = null;
+        for (const [, p] of this._workerPending) p.reject(err);
+        this._workerPending.clear();
+      };
+      w.on('error', (err) => {
+        if (this._worker === w) this._useWorker = false;
+        failAll(err);
+      });
+      w.on('exit', () => { failAll(new Error('Hash worker exited')); });
+      this._worker = w;
+      return w;
+    } catch {
+      this._useWorker = false;
+      return null;
+    }
+  }
+
+  _callWorker(payload) {
+    const w = this._ensureWorker();
+    if (!w) return Promise.reject(new Error('Worker unavailable'));
+    const id = ++this._msgId;
+    return new Promise((resolve, reject) => {
+      this._workerPending.set(id, { resolve, reject });
+      try {
+        w.postMessage({ ...payload, id });
+      } catch (err) {
+        this._workerPending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  _disposeWorker() {
+    const w = this._worker;
+    this._worker = null;
+    const pending = Array.from(this._workerPending.values());
+    this._workerPending.clear();
+    const err = new Error('Hash worker disposed');
+    for (const p of pending) {
+      try { p.reject(err); } catch {}
+    }
+    if (w) {
+      try { w.postMessage({ cmd: 'close' }); } catch {}
+      try { w.terminate().catch(() => {}); } catch {}
+    }
   }
 
   reset() {
     this.stop();
+    this._gen++;
     this.hash = crypto.createHash(this.algo);
     this.offset = 0;
     this._finalized = false;
+    if (this._worker) {
+      this._callWorker({ cmd: 'reset', gen: this._gen, algo: this.algo }).catch(() => {});
+    }
   }
 
   _completedPrefix() {
@@ -229,23 +304,66 @@ class ProgressiveHasher {
     }
     const target = limit != null ? limit : this._completedPrefix();
     if (target <= this.offset || !this.job.filePath || !fs.existsSync(this.job.filePath)) return Promise.resolve();
-    this._busy = hashFile(this.job.filePath, null, { start: this.offset, end: target, hashers: { [this.algo]: this.hash } })
-      .then(n => { this.offset += n; })
+    const myGen = this._gen;
+    const startOff = this.offset;
+    const fp = this.job.filePath;
+    if (this._useWorker) {
+      this._busy = this._callWorker({ cmd: 'pump', gen: myGen, algo: this.algo, filePath: fp, start: startOff, end: target })
+        .then((res) => {
+          if (myGen === this._gen && !res.ignored && typeof res.offset === 'number') {
+            this.offset = res.offset;
+          }
+        })
+        .catch(() => {
+          if (myGen === this._gen) {
+            this.offset = 0;
+            this.hash = crypto.createHash(this.algo);
+          }
+        })
+        .finally(() => { this._busy = null; });
+      return this._busy;
+    }
+    this._busy = hashFile(fp, null, { start: startOff, end: target, hashers: { [this.algo]: this.hash } })
+      .then(n => { if (myGen === this._gen) this.offset += n; })
+      .catch(() => {
+        if (myGen === this._gen) {
+          this.hash = crypto.createHash(this.algo);
+          this.offset = 0;
+        }
+      })
       .finally(() => { this._busy = null; });
     return this._busy;
   }
 
-  /** Called after 'completed': hash the remainder and return hex digest. */
+  /** Called after 'completed': hash the remainder off-main-thread and return hex digest. */
   async finalize(totalBytes) {
     this.stop();
     if (this._busy) await this._busy.catch(() => {});
+    const myGen = this._gen;
+    const fp = this.job.filePath;
+    if (this._useWorker && fp && fs.existsSync(fp)) {
+      try {
+        const res = await this._callWorker({ cmd: 'finalize', gen: myGen, algo: this.algo, filePath: fp, totalBytes });
+        this._finalized = true;
+        this._disposeWorker();
+        return res.hex;
+      } catch {
+        this._disposeWorker();
+      }
+    }
     if (this._finalized || (this.offset > 0 && this._completedPrefix() < this.offset)) {
-      this.hash = crypto.createHash(this.algo); // segments were re-initialized or restarted: hash cleanly
+      this.hash = crypto.createHash(this.algo);
       this.offset = 0;
       this._finalized = false;
     }
-    await this.pump(totalBytes);
+    if (fp && fs.existsSync(fp)) {
+      const res = await hashFile(fp, [this.algo], { start: 0, end: totalBytes });
+      this._finalized = true;
+      this._disposeWorker();
+      return res[this.algo];
+    }
     this._finalized = true;
+    this._disposeWorker();
     return this.hash.digest('hex');
   }
 }
@@ -499,6 +617,7 @@ class SpeedLimiter {
   setGlobalLimit(bps) {
     this.globalBps = Math.max(0, Math.floor(Number(bps) || 0));
     this._ensure();
+    this._syncNativeLimits();
   }
 
   setJobLimit(jobId, bps) {
@@ -506,6 +625,29 @@ class SpeedLimiter {
     if (val > 0) this.jobBps.set(jobId, val);
     else { this.jobBps.delete(jobId); this._state.delete(`job:${jobId}`); }
     this._ensure();
+    this._syncNativeLimits();
+  }
+
+  _syncNativeLimits() {
+    const allJobs = [...this.getJobs()];
+    const activeCount = Math.max(1, allJobs.filter(j => j && (j.status === 'downloading' || j.status === 'probing')).length);
+    const globalShare = this.globalBps > 0 ? Math.max(16 * 1024, Math.floor(this.globalBps / activeCount)) : 0;
+    for (const job of allJobs) {
+      if (!job || !['queued', 'resolving', 'probing', 'downloading'].includes(job.status)) continue;
+      const owners = (job.resolverType === 'youtube' && Array.isArray(job._ytSubJobs) && job._ytSubJobs.length > 0)
+        ? job._ytSubJobs.filter(Boolean)
+        : [job];
+      const perJob = this.jobBps.get(job.id) || 0;
+      let eff = 0;
+      if (globalShare > 0 && perJob > 0) eff = Math.min(globalShare, perJob);
+      else eff = globalShare || perJob;
+      if (eff > 0 && owners.length > 1) eff = Math.max(16 * 1024, Math.floor(eff / owners.length));
+      for (const owner of owners) {
+        if (typeof owner.setNativeSpeedLimit === 'function') {
+          owner.setNativeSpeedLimit(eff);
+        }
+      }
+    }
   }
 
   _ensure() {
@@ -544,11 +686,13 @@ class SpeedLimiter {
     this._lastTick = now;
     const collectOwners = (job) => {
       if (job.resolverType === 'youtube' && Array.isArray(job._ytSubJobs) && job._ytSubJobs.length > 0) {
-        return job._ytSubJobs.filter(s => s && s.status === 'downloading' && s.activeWorkers);
+        return job._ytSubJobs.filter(s => s && s.status === 'downloading' && (s.activeWorkers || s._nativeTurboProc));
       }
-      return job.activeWorkers ? [job] : [];
+      return (job.activeWorkers || job._nativeTurboProc) ? [job] : [];
     };
     const running = [...this.getJobs()].filter(j => j.status === 'downloading' && collectOwners(j).length > 0);
+    this._syncNativeLimits();
+
     const hold = new Set();
     if (this.globalBps > 0 && this._bucketOver('global', running, this.globalBps, dt)) running.forEach(j => hold.add(j));
     for (const j of running) {
@@ -560,6 +704,7 @@ class SpeedLimiter {
     for (const j of running) {
       const limited = this.globalBps > 0 || this.jobBps.has(j.id);
       for (const owner of collectOwners(j)) {
+        if (!owner.activeWorkers || owner.activeWorkers.size === 0) continue;
         const segById = new Map();
         for (const s of owner.segments) segById.set(s.id, s);
         for (const [segId, w] of owner.activeWorkers) {
@@ -593,6 +738,14 @@ class SpeedLimiter {
       }
     }
     this._paused.clear();
+    for (const j of this.getJobs()) {
+      if (typeof j.setNativeSpeedLimit === 'function') j.setNativeSpeedLimit(0);
+      if (Array.isArray(j._ytSubJobs)) {
+        for (const sub of j._ytSubJobs) {
+          if (sub && typeof sub.setNativeSpeedLimit === 'function') sub.setNativeSpeedLimit(0);
+        }
+      }
+    }
   }
 }
 
@@ -638,6 +791,7 @@ function attachIdmFeatures(job, { baseDir, autoCategory = true, verify = true, e
     if (hasher) {
       if (job.status === 'paused' || job.status === 'canceled' || job.status === 'error') {
         hasher.stop();
+        hasher._disposeWorker();
       } else if (job.status === 'downloading') {
         hasher.start();
       }
@@ -674,6 +828,7 @@ function attachIdmFeatures(job, { baseDir, autoCategory = true, verify = true, e
     detach() {
       detachWatch();
       hasher?.stop();
+      hasher?._disposeWorker?.();
       job.off('update', onUpdate);
       job.off('completed', onCompleted);
       job.toJSON = origToJSON;
@@ -738,6 +893,7 @@ async function assertSafeRemoteUrl(rawUrl) {
   }
   if (netMod.isIP(host)) {
     if (isPrivateIpAddress(host)) throw new Error('Blocked private/loopback IP');
+    Object.defineProperty(parsed, '_resolvedAddresses', { value: [host], enumerable: false, configurable: true });
     return parsed;
   }
   const resolved = await dnsMod.lookup(host, { all: true }).catch(() => []);
@@ -747,6 +903,7 @@ async function assertSafeRemoteUrl(rawUrl) {
       throw new Error('Blocked private/internal resolved IP');
     }
   }
+  Object.defineProperty(parsed, '_resolvedAddresses', { value: resolved.map(e => e.address), enumerable: false, configurable: true });
   return parsed;
 }
 
@@ -758,7 +915,8 @@ function stripCrossOriginHeaders(headers, fromUrl, toUrl) {
     if (a !== b) {
       for (const k of Object.keys(out)) {
         const low = k.toLowerCase();
-        if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization') delete out[k];
+        if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization' ||
+            low === 'x-api-key' || low === 'x-auth-token') delete out[k];
       }
     }
   } catch {}

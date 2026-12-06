@@ -3,7 +3,7 @@
 set -euo pipefail
 
 echo "=================================================="
-echo "  Duytai Downloader v7.7.1 - macOS Setup"
+echo "  Duytai Downloader v7.8.0 - macOS Setup"
 echo "=================================================="
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -18,12 +18,17 @@ mkdir -p "$CORE_DIR"
 if [ -d "$APP_SRC/Contents/Resources/core" ]; then
   cp -R "$APP_SRC/Contents/Resources/core/"* "$CORE_DIR/"
   cp "$APP_SRC/Contents/Resources/duytai-native-host.sh" "$HOST_SH"
+  if [ -x "$APP_SRC/Contents/MacOS/duytai-turbo" ]; then
+    mkdir -p "$SUPPORT_DIR/bin"
+    cp "$APP_SRC/Contents/MacOS/duytai-turbo" "$SUPPORT_DIR/bin/duytai-turbo"
+    chmod +x "$SUPPORT_DIR/bin/duytai-turbo"
+  fi
 elif [ -d "$SCRIPT_DIR/core" ]; then
   cp -R "$SCRIPT_DIR/core/"* "$CORE_DIR/"
   cp "$SCRIPT_DIR/duytai-native-host.sh" "$HOST_SH"
 else
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-  cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" \
+  cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" "$ROOT_DIR/hash-worker.js" \
      "$ROOT_DIR/clipboard-batch.js" "$ROOT_DIR/cli.js" "$ROOT_DIR/duytai-native-host.js" "$CORE_DIR/"
   if [ -f "$ROOT_DIR/package.json" ]; then cp "$ROOT_DIR/package.json" "$CORE_DIR/"; fi
   cp -R "$ROOT_DIR/public" "$ROOT_DIR/extension" "$CORE_DIR/"

@@ -14,9 +14,9 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("DOANDUY Software")]
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
-[assembly: AssemblyVersion("7.7.1.0")]
-[assembly: AssemblyFileVersion("7.7.1.0")]
-[assembly: AssemblyInformationalVersion("7.7.1")]
+[assembly: AssemblyVersion("7.8.0.0")]
+[assembly: AssemblyFileVersion("7.8.0.0")]
+[assembly: AssemblyInformationalVersion("7.8.0")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDMSetup
@@ -83,6 +83,7 @@ namespace HyperIDMSetup
             ShutdownRunningDaemon();
             StopProcessesByName("Duytai");
             StopProcessesByName("HyperIDM");
+            StopProcessesByName("duytai-turbo");
 
             // 1. Extract embedded payload.zip resource into %LOCALAPPDATA%\Programs\Duytai with Zip-Slip protection
             bool extractedPayload = false;

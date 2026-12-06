@@ -25,8 +25,22 @@ lipo -create "$DIST_DIR/DuytaiMac-arm64" "$DIST_DIR/DuytaiMac-x86_64" \
 rm -f "$DIST_DIR/DuytaiMac-arm64" "$DIST_DIR/DuytaiMac-x86_64"
 chmod +x "$APP_BUNDLE/Contents/MacOS/Duytai"
 
+if command -v go >/dev/null 2>&1 && [ -d "$ROOT_DIR/native/duytai-turbo" ]; then
+  echo "[1.5/4] Compiling arm64 & x86_64 Go Native Turbo data-plane..."
+  (
+    cd "$ROOT_DIR/native/duytai-turbo"
+    CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$DIST_DIR/duytai-turbo-arm64" .
+    CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$DIST_DIR/duytai-turbo-x86_64" .
+  )
+  lipo -create "$DIST_DIR/duytai-turbo-arm64" "$DIST_DIR/duytai-turbo-x86_64" \
+    -output "$APP_BUNDLE/Contents/MacOS/duytai-turbo"
+  rm -f "$DIST_DIR/duytai-turbo-arm64" "$DIST_DIR/duytai-turbo-x86_64"
+  chmod +x "$APP_BUNDLE/Contents/MacOS/duytai-turbo"
+  file "$APP_BUNDLE/Contents/MacOS/duytai-turbo"
+fi
+
 echo "[2/4] Bundling Duytai Cross-Platform Core + Extension..."
-cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" \
+cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" "$ROOT_DIR/hash-worker.js" \
    "$ROOT_DIR/clipboard-batch.js" "$ROOT_DIR/cli.js" "$ROOT_DIR/duytai-native-host.js" \
    "$APP_BUNDLE/Contents/Resources/core/"
 if [ -f "$ROOT_DIR/package.json" ]; then cp "$ROOT_DIR/package.json" "$APP_BUNDLE/Contents/Resources/core/"; fi
@@ -61,8 +75,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Duytai</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>7.7.1</string>
-  <key>CFBundleVersion</key><string>70701</string>
+  <key>CFBundleShortVersionString</key><string>7.8.0</string>
+  <key>CFBundleVersion</key><string>70800</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHumanReadableCopyright</key><string>Copyright © 2026 DOANDUY Software. All rights reserved.</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -87,6 +101,13 @@ echo "[3.5/4] Signing Duytai.app with Hardened Runtime & Minimal Entitlements...
 ENTITLEMENTS="$SCRIPT_DIR/entitlements.plist"
 SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+if [ -x "$APP_BUNDLE/Contents/MacOS/duytai-turbo" ]; then
+  if [ "$SIGN_ID" != "-" ]; then
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE/Contents/MacOS/duytai-turbo"
+  else
+    codesign --force --options runtime --sign - "$APP_BUNDLE/Contents/MacOS/duytai-turbo"
+  fi
+fi
 if [ "$SIGN_ID" != "-" ]; then
   codesign --force --options runtime --entitlements "$ENTITLEMENTS" --timestamp --sign "$SIGN_ID" "$APP_BUNDLE/Contents/MacOS/Duytai"
   codesign --force --options runtime --entitlements "$ENTITLEMENTS" --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"

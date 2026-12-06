@@ -30,10 +30,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Verify Core Engine, Version Sync & Automated Test Suite on macOS
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: native/duytai-turbo/go.mod
+      - name: Build & Test Native Go Turbo + Dual-Engine Suite on macOS
         run: |
           npm run check
+          mkdir -p bin
+          (
+            cd native/duytai-turbo
+            go vet ./...
+            go test -timeout 30s -v ./...
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../bin/duytai-turbo .
+          )
+          ./bin/duytai-turbo --version
           npm test
+          DUYTAI_DISABLE_NATIVE=1 node --test tests/core.test.js
       - name: Build & Code-Sign Universal macOS App & DMG
         run: |
           chmod +x macos/build-macos-app.sh macos/Install-Duytai-macOS.sh macos/duytai-native-host.sh
@@ -41,6 +54,9 @@ jobs:
           bash -n macos/Install-Duytai-macOS.sh
           bash -n macos/duytai-native-host.sh
           ./macos/build-macos-app.sh
+          file dist/Duytai.app/Contents/MacOS/duytai-turbo | grep -q "arm64"
+          file dist/Duytai.app/Contents/MacOS/duytai-turbo | grep -q "x86_64"
+          node -e "const p=require('./dist/Duytai.app/Contents/Resources/core/engine.js').findNativeTurboBinary(); if(!p || !p.endsWith('dist/Duytai.app/Contents/MacOS/duytai-turbo')) throw new Error('Wrong macOS turbo discovery path: '+p); console.log('[OK] macOS bundle runtime turbo discovery:', p);"
       - uses: actions/upload-artifact@v4
         with:
           name: Duytai-macOS-Universal
@@ -98,7 +114,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Run Automated Core Test Suite, Compile & Package Windows Binaries
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: native/duytai-turbo/go.mod
+      - name: Build Native Go Turbo, Run Dual-Engine Tests, Compile & Package Windows Binaries
         shell: powershell
         env:
           DUYTAI_WIN_PFX_BASE64: ${{ secrets.DUYTAI_WIN_PFX_BASE64 }}
@@ -107,21 +127,38 @@ jobs:
         run: |
           npm run check
           if ($LASTEXITCODE -ne 0) { throw "Core syntax / version check failed" }
+          New-Item -ItemType Directory -Path "bin" -Force | Out-Null
+          Push-Location native\duytai-turbo
+          $env:CGO_ENABLED = '0'
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw "Go vet failed" }
+          go test -timeout 30s -v ./...
+          if ($LASTEXITCODE -ne 0) { throw "Go unit tests failed" }
+          go build -trimpath -ldflags="-s -w" -o ..\..\bin\duytai-turbo.exe .
+          if ($LASTEXITCODE -ne 0) { throw "Failed to compile bin\duytai-turbo.exe" }
+          Pop-Location
+          & .\bin\duytai-turbo.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "duytai-turbo.exe --version failed" }
           npm test
-          if ($LASTEXITCODE -ne 0) { throw "Core automated tests failed" }
+          if ($LASTEXITCODE -ne 0) { throw "Dual-engine automated tests failed" }
+          $env:DUYTAI_DISABLE_NATIVE = '1'
+          node --test tests/core.test.js
+          if ($LASTEXITCODE -ne 0) { throw "Option 1 JS fallback tests failed" }
+          $env:DUYTAI_DISABLE_NATIVE = ''
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           & $csc /nologo /target:winexe /platform:x64 /optimize+ /win32icon:assets\Duytai.ico /win32manifest:app.manifest /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll /r:System.Web.Extensions.dll /out:Duytai.exe HyperIDM.cs
           if ($LASTEXITCODE -ne 0) { throw "Failed to compile Duytai.exe" }
           Copy-Item Duytai.exe HyperIDM.exe -Force
-          & .\Sign-Duytai.ps1 -TargetPaths @(".\Duytai.exe", ".\HyperIDM.exe")
+          & .\Sign-Duytai.ps1 -TargetPaths @(".\Duytai.exe", ".\HyperIDM.exe", ".\bin\duytai-turbo.exe")
 
           $stage = Join-Path $env:TEMP "duytai_stage_ci"
           Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path "$stage\public", "$stage\extension", "$stage\assets" -Force | Out-Null
-          foreach ($f in @("package.json","engine.js","server.js","idm-features.js","clipboard-batch.js","cli.js","duytai-native-host.js","HyperIDM.cs","app.manifest","Install-HyperIDM.ps1","Install-HyperIDM.bat","Duytai.exe","HyperIDM.exe")) {
+          New-Item -ItemType Directory -Path "$stage\public", "$stage\extension", "$stage\assets", "$stage\bin" -Force | Out-Null
+          foreach ($f in @("package.json","engine.js","server.js","idm-features.js","hash-worker.js","clipboard-batch.js","cli.js","duytai-native-host.js","HyperIDM.cs","app.manifest","Install-HyperIDM.ps1","Install-HyperIDM.bat","Duytai.exe","HyperIDM.exe")) {
               if (Test-Path $f) { Copy-Item $f "$stage\$f" -Force }
           }
+          Copy-Item "bin\duytai-turbo.exe" "$stage\bin\duytai-turbo.exe" -Force
           Copy-Item "public\*" "$stage\public" -Recurse -Force
           Copy-Item "extension\*" "$stage\extension" -Recurse -Force
           Copy-Item "assets\*" "$stage\assets" -Recurse -Force
@@ -189,7 +226,7 @@ jobs:
           - **macOS Universal (Apple Silicon M1–M4 + Intel)**: \`Duytai-macOS-Universal.dmg\` (Hardened Runtime + Core Bundle + Clipboard Batch + CLI)
           - **Android 8.0+ (SDK 35)**: \`Duytai-Android.apk\` (V1–V4 Signed Release APK)
           - **Browser Integration (Chrome / Edge / Cốc Cốc / Brave / Firefox)**: \`Duytai-Browser-Extension.zip\` (Manifest V3 v${PKG_VER})
-          - **v${PKG_VER} Highlights**: Zero-idle-SSD-wear async read-only browser watcher, <0.2% idle CPU desktop host, closed-Shadow-DOM MV3 extension security hardening, IPv6-mapped SSRF & redirect guards, persistent scheduler & auto-update check, \`SHA256SUMS.txt\` verified.
+          - **v${PKG_VER} Highlights**: Hybrid Dual-Engine Upgrade — Native Go HTTP/2 Data-Plane (\`duytai-turbo\` with zero-startup-tax Conn #1, Windows TCP Auto-Tuning, \`FSCTL_SET_SPARSE\`, 1MB coalesced \`WriteAt\`, cross-engine \`.hyper.json\` resume & live SpeedLimiter IPC) + Upgraded Pure-JS Fallback Engine (off-main-thread \`worker_threads\` ProgressiveHasher, dual-guarded Tail Zone, ETA-gated non-destructive Work-Stealing, Wi-Fi-safe 6s/2.2s stall watchdog, frozen \`wireEnd\` teardown, async IPv4/IPv6 SSRF-safe DNS pool), \`SHA256SUMS.txt\` verified.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then

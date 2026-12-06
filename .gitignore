@@ -8,6 +8,7 @@ jobs-history.json
 *.mp4
 
 bin/yt-dlp.exe
+bin/duytai-turbo
 android/.gradle/
 android/.kotlin/
 android/build/

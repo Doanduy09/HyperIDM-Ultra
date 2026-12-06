@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { assertSafeRemoteUrl, isPrivateIpAddress } = require('./idm-features');
 
 // Bounded DNS + Edge Latency Pool Cache (30s TTL, max 200 hostnames)
@@ -75,6 +75,29 @@ function findBinary(name) {
     if (c && fs.existsSync(c)) return c;
   }
   return exeName;
+}
+
+// Trusted-path-only lookup for bundled native Go Turbo data-plane binary (never falls back to untrusted PATH)
+function findNativeTurboBinary() {
+  const disabled = String(process.env.DUYTAI_DISABLE_NATIVE || '').trim().toLowerCase();
+  if (disabled === '1' || disabled === 'true' || disabled === 'yes') return '';
+  const exeName = process.platform === 'win32' ? 'duytai-turbo.exe' : 'duytai-turbo';
+  const candidates = [
+    path.join(__dirname, 'bin', exeName),
+    path.join(__dirname, '..', '..', 'MacOS', exeName),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Duytai', 'bin', exeName),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'HyperIDM', 'bin', exeName),
+    '/Applications/Duytai.app/Contents/MacOS/duytai-turbo',
+    path.join(process.env.HOME || '', 'Library', 'Application Support', 'Duytai', 'bin', exeName)
+  ];
+  for (const c of candidates) {
+    try {
+      if (c && path.isAbsolute(c) && fs.existsSync(c) && fs.statSync(c).isFile()) {
+        return c;
+      }
+    } catch {}
+  }
+  return '';
 }
 
 const GENERIC_FILENAME_RE = /^(?:download|downloading|uc|export|file|attachment|index|videoplayback)(?:\.[a-z0-9]{1,5})?$/i;
@@ -445,7 +468,8 @@ function stripCrossOriginSensitiveHeaders(headers, fromOrigin, toUrl) {
   if (fromOrigin && targetOrigin && fromOrigin !== targetOrigin) {
     for (const k of Object.keys(out)) {
       const low = k.toLowerCase();
-      if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization') {
+      if (low === 'cookie' || low === 'authorization' || low === 'proxy-authorization' ||
+          low === 'x-api-key' || low === 'x-auth-token') {
         delete out[k];
       } else if (low === 'referer') {
         try {
@@ -556,6 +580,10 @@ class DownloadJob extends EventEmitter {
     this._activeSavePromise = null;
     this._journalLoaded = false;
     this._firstPendingIdx = 0;
+    this._nativeTurboProc = null;
+    this._nativeTurboDonePromise = null;
+    this._nativeStopLock = null;
+    this._nativeLimitBps = 0;
   }
 
   toJSON() {
@@ -628,11 +656,17 @@ class DownloadJob extends EventEmitter {
   }
 
   async _assertSubresourceSafe(targetUrl) {
-    if (!this.enforceSafeUrl && !this._rootIsPublic) return;
-    await assertSafeRemoteUrl(targetUrl);
+    if (!this.enforceSafeUrl && !this._rootIsPublic) return null;
+    return assertSafeRemoteUrl(targetUrl);
   }
 
   async start() {
+    if (this._nativeStopLock) {
+      await this._nativeStopLock.catch(() => {});
+    }
+    if (this._nativeTurboDonePromise) {
+      await this._nativeTurboDonePromise.catch(() => {});
+    }
     if (['downloading', 'probing', 'resolving', 'muxing', 'completed'].includes(this.status)) return;
     const epoch = ++this._runEpoch;
     this.error = null;
@@ -733,6 +767,12 @@ class DownloadJob extends EventEmitter {
       this.status = 'probing';
       this.emit('update', this.toJSON());
 
+      // Fast Path (Option 2): Delegate direct HTTP/HTTPS downloads to Native Go Data-Plane (HTTP/2 + zero-tax Conn #1)
+      if (!this._isHlsManifestUrl(this.finalUrl || this.url) && findNativeTurboBinary()) {
+        const handledByNative = await this._executeNativeTurboPipeline(epoch);
+        if (handledByNative || epoch !== this._runEpoch) return;
+      }
+
       const hasExistingJournal = Boolean(
         this.stateFilePath && (fs.existsSync(this.stateFilePath) || fs.existsSync(`${this.stateFilePath}.tmp`))
       );
@@ -748,16 +788,14 @@ class DownloadJob extends EventEmitter {
 
       if (needFreshProbe) {
         const preProbeUrl = this.finalUrl;
-        const [meta] = await Promise.all([
-          this._probeUrl(preProbeUrl, 0, null, 0, epoch),
-          this._resolveCdnPool(preProbeUrl)
-        ]);
+        // Resolve CDN edge pool asynchronously so TCP latency probing never stalls Wave-0 startup
+        this._resolveCdnPool(preProbeUrl).catch(() => {});
+        const meta = await this._probeUrl(preProbeUrl, 0, null, 0, epoch);
         if (epoch !== this._runEpoch) return;
         this.finalUrl = meta.finalUrl;
         try {
           if (new URL(this.finalUrl).hostname !== new URL(preProbeUrl).hostname) {
-            await this._resolveCdnPool(this.finalUrl);
-            if (epoch !== this._runEpoch) return;
+            this._resolveCdnPool(this.finalUrl).catch(() => {});
           }
         } catch {}
         this.probeTotalBytes = meta.totalBytes || 0;
@@ -805,8 +843,7 @@ class DownloadJob extends EventEmitter {
           this._journalLoaded = true;
         }
       } else {
-        await this._resolveCdnPool(this.finalUrl);
-        if (epoch !== this._runEpoch) return;
+        this._resolveCdnPool(this.finalUrl).catch(() => {});
       }
 
       const preStat = this.segments.length > 0 && this.segments.every(s => s.status === 'completed') && fs.existsSync(this.filePath)
@@ -852,6 +889,349 @@ class DownloadJob extends EventEmitter {
       await this._cleanupHandles();
       this.emit('update', this.toJSON());
     }
+  }
+
+  setNativeSpeedLimit(bps) {
+    const clean = Math.max(0, Math.round(Number(bps) || 0));
+    if (this._nativeLimitBps === clean && !this._nativeTurboProc) return;
+    const prev = this._nativeLimitBps;
+    this._nativeLimitBps = clean;
+    const proc = this._nativeTurboProc;
+    if (proc && proc.stdin && !proc.stdin.destroyed && proc.stdin.writable && prev !== clean) {
+      try {
+        proc.stdin.write(`${JSON.stringify({ cmd: 'limit', bps: clean })}\n`);
+      } catch {}
+    }
+  }
+
+  async _stopNativeTurbo(cmd = 'pause') {
+    const proc = this._nativeTurboProc;
+    const doneP = this._nativeTurboDonePromise;
+    if (!proc) {
+      if (doneP) await doneP.catch(() => {});
+      return;
+    }
+    try {
+      if (proc.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
+        proc.stdin.write(`${JSON.stringify({ cmd })}\n`);
+      }
+    } catch {}
+
+    const waitExit = doneP || new Promise((resolve) => proc.once('close', resolve));
+    let timedOut = false;
+    await Promise.race([
+      waitExit.catch(() => {}),
+      new Promise((resolve) => {
+        const t = setTimeout(() => { timedOut = true; resolve(); }, 2500);
+        t.unref?.();
+      })
+    ]);
+    if (timedOut && this._nativeTurboProc === proc) {
+      try { proc.kill(); } catch {}
+      await Promise.race([
+        waitExit.catch(() => {}),
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 1500);
+          t.unref?.();
+        })
+      ]);
+    }
+  }
+
+  async _executeNativeTurboPipeline(epoch = this._runEpoch) {
+    const binPath = findNativeTurboBinary();
+    if (!binPath) return false;
+    if (epoch !== this._runEpoch) return true;
+
+    const targetUrl = this.finalUrl || this.url;
+    if (!/^https?:\/\//i.test(targetUrl)) return false;
+
+    if (this.filePath) {
+      RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
+      if (!this.stateFilePath) this.stateFilePath = `${this.filePath}.hyper.json`;
+      if (this.segments.length > 0 && !fs.existsSync(this.stateFilePath) && !fs.existsSync(`${this.stateFilePath}.tmp`)) {
+        await this._saveStateJournal(false).catch(() => {});
+      }
+    }
+
+    const reservedPaths = [];
+    for (const [k, ownerId] of RESERVED_TARGET_PATHS.entries()) {
+      if (ownerId !== this.id) reservedPaths.push(k);
+    }
+
+    const startCfg = {
+      id: this.id,
+      url: this.url,
+      finalUrl: targetUrl,
+      filePath: this.filePath || '',
+      saveDir: this.saveDir,
+      fileName: this.fileName || '',
+      stateFilePath: this.stateFilePath || '',
+      maxConnections: this.maxConnections,
+      maxBytesLimit: this.maxBytesLimit || 0,
+      headers: stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, targetUrl),
+      headersOrigin: this._headersOrigin || safeUrlOrigin(targetUrl),
+      userAgent: this.userAgent,
+      allowInsecureTls: Boolean(this.allowInsecureTls),
+      enforceSafeUrl: Boolean(this.enforceSafeUrl || this._rootIsPublic),
+      keepStateOnComplete: Boolean(this._keepStateOnComplete),
+      initialLimitBps: Math.max(0, Math.round(this._nativeLimitBps || 0)),
+      reservedPaths
+    };
+
+    return new Promise((resolve, reject) => {
+      let child = null;
+      let settled = false;
+      let receivedMeta = false;
+      let shouldFallback = false;
+      let spawnErr = null;
+      let completedEvent = null;
+      let pausedEvent = null;
+      let nativeError = '';
+      let stdoutBuf = '';
+      let stderrBuf = '';
+
+      const finish = (isErr, val) => {
+        if (settled) return;
+        settled = true;
+        if (this._nativeTurboProc === child) this._nativeTurboProc = null;
+        if (this._nativeTurboDonePromise === donePromise) this._nativeTurboDonePromise = null;
+        if (isErr) reject(val);
+        else resolve(val);
+      };
+
+      try {
+        child = spawn(binPath, [], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true
+        });
+      } catch {
+        return resolve(false);
+      }
+
+      let resolveDone;
+      const donePromise = new Promise((r) => { resolveDone = r; });
+      this._nativeTurboProc = child;
+      this._nativeTurboDonePromise = donePromise;
+
+      if (child.stdin) {
+        child.stdin.on('error', () => {});
+      }
+
+      const handleEvent = (ev) => {
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.type === 'hello') {
+          if (ev.proto !== 1) {
+            shouldFallback = true;
+            try { child.kill(); } catch {}
+          }
+          return;
+        }
+        if (ev.type === 'fallback') {
+          if (!receivedMeta) {
+            shouldFallback = true;
+          }
+          return;
+        }
+        if (ev.type === 'meta') {
+          receivedMeta = true;
+          // Always record Go-created filePath even if cancel() invalidated epoch mid-flight so cancel can clean it up.
+          if (ev.filePath && !this.filePath) {
+            this.filePath = ev.filePath;
+            this.fileName = ev.fileName || path.basename(ev.filePath);
+            this.stateFilePath = `${this.filePath}.hyper.json`;
+            RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
+          }
+          if (epoch !== this._runEpoch) return;
+          if (ev.finalUrl) {
+            this.headers = stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, ev.finalUrl);
+            this.finalUrl = ev.finalUrl;
+            this._headersOrigin = safeUrlOrigin(ev.finalUrl);
+          }
+          if (ev.filePath) {
+            this.filePath = ev.filePath;
+            this.fileName = ev.fileName || path.basename(ev.filePath);
+            this.stateFilePath = `${this.filePath}.hyper.json`;
+            RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
+          } else if (ev.fileName) {
+            this.fileName = ev.fileName;
+          }
+          if (typeof ev.totalBytes === 'number') this.totalBytes = ev.totalBytes;
+          if (typeof ev.probeTotalBytes === 'number') this.probeTotalBytes = ev.probeTotalBytes;
+          if (typeof ev.acceptRanges === 'boolean') this.acceptRanges = ev.acceptRanges;
+          if (ev.etag) this.etag = ev.etag;
+          if (ev.lastModified) this.lastModified = ev.lastModified;
+          if (ev.mimeType) this.mimeType = ev.mimeType;
+          if (ev.serverHeader) this.serverHeader = ev.serverHeader;
+          if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
+          if (this.status !== 'paused' && this.status !== 'canceled') {
+            this.status = 'downloading';
+            this.startTime = Date.now();
+            this._sessionStartBytes = this.downloadedBytes;
+            this._journalLoaded = true;
+            this.emit('update', this.toJSON());
+          }
+          return;
+        }
+
+        if (ev.type === 'progress') {
+          if (epoch !== this._runEpoch || this.status !== 'downloading') return;
+          if (typeof ev.downloadedBytes === 'number') this.downloadedBytes = ev.downloadedBytes;
+          if (typeof ev.totalBytes === 'number' && ev.totalBytes > 0) this.totalBytes = ev.totalBytes;
+          if (typeof ev.currentSpeedBps === 'number') this.currentSpeedBps = ev.currentSpeedBps;
+          if (typeof ev.peakSpeedBps === 'number' && ev.peakSpeedBps > this.peakSpeedBps) {
+            this.peakSpeedBps = ev.peakSpeedBps;
+          }
+          this.etaSeconds = typeof ev.etaSeconds === 'number' ? ev.etaSeconds : null;
+          if (typeof ev.stealCount === 'number') this.stealCount = ev.stealCount;
+          if (typeof ev.recycleCount === 'number') this.recycleCount = ev.recycleCount;
+          if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
+          if (Array.isArray(ev.segments)) this.segments = ev.segments;
+          this.speedHistory.push({ t: Date.now(), speedBps: this.currentSpeedBps });
+          if (this.speedHistory.length > 60) this.speedHistory.shift();
+          this.emit('update', this.toJSON());
+          return;
+        }
+
+        if (ev.type === 'paused') {
+          if (epoch !== this._runEpoch && this.status !== 'paused') return;
+          pausedEvent = ev;
+          if (typeof ev.downloadedBytes === 'number') this.downloadedBytes = ev.downloadedBytes;
+          if (typeof ev.totalBytes === 'number' && ev.totalBytes > 0) this.totalBytes = ev.totalBytes;
+          if (typeof ev.peakSpeedBps === 'number' && ev.peakSpeedBps > this.peakSpeedBps) {
+            this.peakSpeedBps = ev.peakSpeedBps;
+          }
+          if (typeof ev.elapsedMs === 'number' && ev.elapsedMs > this.elapsedMs) {
+            this.elapsedMs = ev.elapsedMs;
+          }
+          if (typeof ev.stealCount === 'number') this.stealCount = ev.stealCount;
+          if (typeof ev.recycleCount === 'number') this.recycleCount = ev.recycleCount;
+          if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
+          if (Array.isArray(ev.segments)) this.segments = ev.segments;
+          // Force reload of exact unsummarized .hyper.json journal on next resume (cross-engine JS/Go parity)
+          this._journalLoaded = false;
+          return;
+        }
+
+        if (ev.type === 'completed') {
+          if (epoch !== this._runEpoch) return;
+          completedEvent = ev;
+          return;
+        }
+
+        if (ev.type === 'error') {
+          if (epoch !== this._runEpoch) return;
+          nativeError = ev.error || 'Native turbo download failed';
+        }
+      };
+
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        let idx;
+        while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (!line) continue;
+          try {
+            handleEvent(JSON.parse(line));
+          } catch {}
+        }
+      });
+
+      child.stderr.on('data', (chunk) => {
+        if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8');
+      });
+
+      child.on('error', (err) => {
+        spawnErr = err;
+        resolveDone();
+        if (!receivedMeta) {
+          finish(false, false);
+        } else {
+          finish(true, err);
+        }
+      });
+
+      child.on('close', (code) => {
+        if (stdoutBuf.trim()) {
+          try { handleEvent(JSON.parse(stdoutBuf.trim())); } catch {}
+          stdoutBuf = '';
+        }
+        resolveDone();
+
+        if (shouldFallback || (spawnErr && !receivedMeta)) {
+          return finish(false, false);
+        }
+
+        if (epoch !== this._runEpoch || this.status === 'paused' || this.status === 'canceled') {
+          if (pausedEvent && typeof pausedEvent.elapsedMs === 'number' && pausedEvent.elapsedMs > this.elapsedMs) {
+            this.elapsedMs = pausedEvent.elapsedMs;
+          }
+          this.startTime = 0;
+          this.currentSpeedBps = 0;
+          this.etaSeconds = null;
+          this._journalLoaded = false;
+          return finish(false, true);
+        }
+
+        if (completedEvent) {
+          const ev = completedEvent;
+          if (ev.finalUrl) this.finalUrl = ev.finalUrl;
+          if (ev.filePath) {
+            this.filePath = ev.filePath;
+            this.fileName = ev.fileName || path.basename(ev.filePath);
+            this.stateFilePath = `${this.filePath}.hyper.json`;
+          }
+          if (typeof ev.totalBytes === 'number' && ev.totalBytes >= 0) this.totalBytes = ev.totalBytes;
+          if (typeof ev.probeTotalBytes === 'number' && ev.probeTotalBytes >= 0) this.probeTotalBytes = ev.probeTotalBytes;
+          this.downloadedBytes = this.totalBytes > 0 ? this.totalBytes : (ev.downloadedBytes || this.downloadedBytes);
+          if (typeof ev.acceptRanges === 'boolean') this.acceptRanges = ev.acceptRanges;
+          if (ev.etag) this.etag = ev.etag;
+          if (ev.lastModified) this.lastModified = ev.lastModified;
+          if (ev.mimeType) this.mimeType = ev.mimeType;
+          if (ev.serverHeader) this.serverHeader = ev.serverHeader;
+          if (typeof ev.peakSpeedBps === 'number' && ev.peakSpeedBps > this.peakSpeedBps) {
+            this.peakSpeedBps = ev.peakSpeedBps;
+          }
+          if (typeof ev.elapsedMs === 'number' && ev.elapsedMs >= 0) {
+            this.elapsedMs = Math.max(this.elapsedMs, ev.elapsedMs);
+          } else if (this.startTime) {
+            this.elapsedMs += Date.now() - this.startTime;
+          }
+          if (typeof ev.stealCount === 'number') this.stealCount = ev.stealCount;
+          if (typeof ev.recycleCount === 'number') this.recycleCount = ev.recycleCount;
+          if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
+          if (Array.isArray(ev.segments) && ev.segments.length > 0) this.segments = ev.segments;
+
+          this.startTime = 0;
+          this.endTime = Date.now();
+          this.currentSpeedBps = 0;
+          this._speedWindow = [];
+          this._activeHedges = 0;
+          this.etaSeconds = 0;
+          this._releaseReservedPath();
+          this.status = 'completed';
+          this.emit('update', this.toJSON());
+          this.emit('completed', this.toJSON());
+          return finish(false, true);
+        }
+
+        if (!receivedMeta && !nativeError && code !== 0) {
+          // Binary failed to initialize before any HTTP progress -> safe fallback to Option 1 JS engine
+          return finish(false, false);
+        }
+
+        const errMsg = nativeError || stderrBuf.trim() || `Native turbo exited with code ${code}`;
+        return finish(true, new Error(errMsg));
+      });
+
+      try {
+        child.stdin.write(`${JSON.stringify(startCfg)}\n`);
+      } catch {
+        try { child.kill(); } catch {}
+        finish(false, false);
+      }
+    });
   }
 
   _isIpswMeUrl(u) {
@@ -1666,6 +2046,24 @@ class DownloadJob extends EventEmitter {
       return;
     }
 
+    const wasNative = Boolean(this._nativeTurboProc || this._nativeTurboDonePromise);
+    if (wasNative) {
+      const stopTask = (async () => {
+        await this._stopNativeTurbo('pause');
+        // Hydrate exact unsummarized segments from Go's durable .hyper.json so refreshJobUrl() & JS resume never overwrite with display buckets
+        await this._tryLoadStateJournal().catch(() => {});
+        await this._cleanupHandles();
+      })();
+      this._nativeStopLock = stopTask;
+      try {
+        await stopTask;
+      } finally {
+        if (this._nativeStopLock === stopTask) this._nativeStopLock = null;
+      }
+      this.emit('update', this.toJSON());
+      return;
+    }
+
     await this._abortAllWorkers();
     await this._saveStateJournal(true);
     await this._cleanupHandles();
@@ -1686,6 +2084,7 @@ class DownloadJob extends EventEmitter {
       clearTimeout(this._rateLimitTimer);
       this._rateLimitTimer = null;
     }
+    await this._stopNativeTurbo('cancel');
     await this._abortYoutubeSubJobs(true);
     await this._abortAllWorkers();
     await this._cleanupHandles();
@@ -1759,13 +2158,17 @@ class DownloadJob extends EventEmitter {
     this._etaSpeedEwma = 0;
     this.etaSeconds = null;
     this._activeHedges = 0;
+    const wasNative = Boolean(this._nativeTurboProc || this._nativeTurboDonePromise);
+    if (wasNative) {
+      await this._stopNativeTurbo(hasCustomTrash ? 'pause' : 'cancel');
+    }
     if (hasCustomTrash && this._ytSubJobs && this._ytSubJobs.length > 0) {
       await Promise.all(this._ytSubJobs.map(j => j.pause().catch(() => {})));
     } else if (!hasCustomTrash) {
       await this._abortYoutubeSubJobs(false);
     }
     await this._abortAllWorkers();
-    if (wasActive && hasCustomTrash) {
+    if (wasActive && hasCustomTrash && !wasNative) {
       await this._saveStateJournal(true).catch(() => {});
     }
     await this._cleanupHandles();
@@ -1832,13 +2235,27 @@ class DownloadJob extends EventEmitter {
     if (redirectCount === 0 && !this._rootIsPublic) {
       this._rootIsPublic = this._detectRootIsPublic(targetUrl);
     }
-    await this._assertSubresourceSafe(targetUrl);
+    const safeParsed = await this._assertSubresourceSafe(targetUrl);
     if (epoch !== this._runEpoch || this.status === 'canceled') {
       throw new Error('Probe aborted');
     }
     const parsed = new URL(targetUrl);
     const isHttps = parsed.protocol === 'https:';
     const transport = isHttps ? https : http;
+    const pinnedAddrs = safeParsed && Array.isArray(safeParsed._resolvedAddresses) && safeParsed._resolvedAddresses.length > 0
+      ? safeParsed._resolvedAddresses
+      : null;
+    const pinnedLookup = pinnedAddrs
+      ? (hostname, opts, cb) => {
+          const callback = typeof opts === 'function' ? opts : cb;
+          const wantAll = Boolean(opts && typeof opts === 'object' && opts.all);
+          if (wantAll) {
+            return callback(null, pinnedAddrs.map(a => ({ address: a, family: net.isIPv6(a) ? 6 : 4 })));
+          }
+          const addr = pinnedAddrs[0];
+          return callback(null, addr, net.isIPv6(addr) ? 6 : 4);
+        }
+      : undefined;
 
     const activeHeaders = reqHeaders
       ? { ...reqHeaders }
@@ -1863,7 +2280,8 @@ class DownloadJob extends EventEmitter {
         agent: isHttps ? sharedHttpsAgent : sharedHttpAgent,
         headers: probeHeaders,
         timeout: 15000,
-        rejectUnauthorized: !this.allowInsecureTls
+        rejectUnauthorized: !this.allowInsecureTls,
+        ...(pinnedLookup ? { lookup: pinnedLookup } : {})
       }, (res) => {
         const code = res.statusCode || 0;
         if ([301, 302, 303, 307, 308].includes(code) && res.headers.location) {
@@ -2079,26 +2497,33 @@ class DownloadJob extends EventEmitter {
         return;
       }
       const port = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+      const restrictPrivate = Boolean(this.enforceSafeUrl || this._rootIsPublic);
       const cacheKey = `${parsed.hostname}:${port}`;
       const cached = DNS_POOL_CACHE.get(cacheKey);
       if (cached && cached.expiresAt > Date.now() && cached.ips.length > 0) {
-        this.cdnIps = cached.ips.slice();
-        return;
+        const filtered = cached.ips.filter((ip) => !restrictPrivate || !isPrivateIpAddress(ip));
+        if (filtered.length > 0 || restrictPrivate) {
+          this.cdnIps = filtered;
+          return;
+        }
       }
 
       const unique = new Set();
       try {
-        const ips4 = await dns.resolve4(parsed.hostname);
-        if (Array.isArray(ips4)) for (const ip of ips4) unique.add(ip);
+        const all = await dns.lookup(parsed.hostname, { all: true });
+        if (Array.isArray(all)) for (const entry of all) if (entry && entry.address) unique.add(entry.address);
       } catch {}
       if (unique.size === 0) {
         try {
-          const all = await dns.lookup(parsed.hostname, { all: true });
-          if (Array.isArray(all)) for (const entry of all) if (entry && entry.address) unique.add(entry.address);
+          const ips4 = await dns.resolve4(parsed.hostname);
+          if (Array.isArray(ips4)) for (const ip of ips4) unique.add(ip);
         } catch {}
       }
 
-      let pool = unique.size > 0 ? Array.from(unique) : [parsed.hostname];
+      let pool = Array.from(unique).filter((ip) => !restrictPrivate || !isPrivateIpAddress(ip));
+      if (pool.length === 0) {
+        pool = restrictPrivate ? [] : [parsed.hostname];
+      }
       if (pool.length > 1) {
         const probeTargets = pool.slice(0, 8);
         const latResults = await Promise.all(probeTargets.map(async (ip) => ({
@@ -2110,11 +2535,13 @@ class DownloadJob extends EventEmitter {
         pool = [...latResults.map(r => r.ip), ...pool.filter(ip => !sortedSet.has(ip))];
       }
 
-      if (DNS_POOL_CACHE.size >= 200) {
-        const firstKey = DNS_POOL_CACHE.keys().next().value;
-        if (firstKey !== undefined) DNS_POOL_CACHE.delete(firstKey);
+      if (pool.length > 0) {
+        if (DNS_POOL_CACHE.size >= 200) {
+          const firstKey = DNS_POOL_CACHE.keys().next().value;
+          if (firstKey !== undefined) DNS_POOL_CACHE.delete(firstKey);
+        }
+        DNS_POOL_CACHE.set(cacheKey, { ips: pool.slice(), expiresAt: Date.now() + DNS_POOL_TTL_MS });
       }
-      DNS_POOL_CACHE.set(cacheKey, { ips: pool.slice(), expiresAt: Date.now() + DNS_POOL_TTL_MS });
       this.cdnIps = pool;
     } catch {
       try {
@@ -2215,9 +2642,12 @@ class DownloadJob extends EventEmitter {
     }
 
     this._firstPendingIdx = 0;
+    let splitMin = this._minSplitSize;
+    if (this.totalBytes < 4 * 1024 * 1024) splitMin = 128 * 1024;
+    else if (this.totalBytes < 16 * 1024 * 1024) splitMin = 256 * 1024;
     const count = Math.min(
-      this.maxConnections,
-      Math.max(1, Math.floor(this.totalBytes / this._minSplitSize))
+      this._targetMaxConnections || this.maxConnections,
+      Math.max(1, Math.floor(this.totalBytes / splitMin))
     );
     const chunkSize = Math.floor(this.totalBytes / count);
 
@@ -2256,7 +2686,8 @@ class DownloadJob extends EventEmitter {
     }
 
     if (shouldCreateFresh && this.totalBytes > 0) {
-      if (process.platform === 'win32') {
+      // Only spawn fsutil sparse on large files (>= 32MB); skips 50-250ms process tax on small/medium files
+      if (process.platform === 'win32' && this.totalBytes >= 32 * 1024 * 1024) {
         await new Promise((resolve) => {
           const t = setTimeout(resolve, 250);
           try {
@@ -2353,9 +2784,10 @@ class DownloadJob extends EventEmitter {
   }
 
   _tryStealFromLargestSegment() {
-    const isTailPhase = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) > 0.75;
-    const isFinalPhase = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) > 0.92;
-    const isEndSprint = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) > 0.98;
+    const remainingTotal = this.totalBytes > 0 ? Math.max(0, this.totalBytes - this.downloadedBytes) : 0;
+    const inTailZone = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) >= 0.85 && remainingTotal <= 32 * 1024 * 1024;
+    const isFinalPhase = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) >= 0.92 && remainingTotal <= 16 * 1024 * 1024;
+    const isEndSprint = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) >= 0.98 && remainingTotal <= 4 * 1024 * 1024;
     const isHugeFile = this.totalBytes > 2 * 1024 * 1024 * 1024;
     if (this.segments.length >= 1024) {
       this._compactCompletedSegments();
@@ -2364,20 +2796,23 @@ class DownloadJob extends EventEmitter {
     const minSplit = isEndSprint
       ? (64 * 1024)
       : (isHugeFile
-        ? (isFinalPhase ? (256 * 1024) : (isTailPhase ? (1024 * 1024) : (2 * 1024 * 1024)))
-        : (isFinalPhase ? (128 * 1024) : (isTailPhase ? (256 * 1024) : this._minSplitSize)));
+        ? (isFinalPhase ? (256 * 1024) : (inTailZone ? (1024 * 1024) : (2 * 1024 * 1024)))
+        : (isFinalPhase ? (128 * 1024) : (inTailZone ? (256 * 1024) : this._minSplitSize)));
 
     let largest = null;
     let maxRemaining = 0;
     let maxScore = -1;
+    const minEtaToSteal = inTailZone ? 0.25 : 0.45;
 
     for (const seg of this.segments) {
       if (seg.status === 'downloading' && seg.end > seg.current) {
         const remaining = seg.end - seg.current + 1;
         if (remaining < minSplit * 2) continue;
-        // Prioritize slow bottleneck segments with high estimated remaining time (ETA-weighted work-stealing)
+        // Skip fast warm sockets that will finish naturally within <450ms (250ms in tail sprint)
         const effSpeed = (seg.speedBps && seg.speedBps > 0) ? Math.max(32 * 1024, seg.speedBps) : (512 * 1024);
-        const score = isTailPhase ? (remaining / effSpeed) : remaining;
+        const etaSec = remaining / effSpeed;
+        if (seg.speedBps && seg.speedBps > 0 && etaSec < minEtaToSteal) continue;
+        const score = inTailZone ? etaSec : remaining;
         if (score > maxScore) {
           maxScore = score;
           maxRemaining = remaining;
@@ -2501,7 +2936,7 @@ class DownloadJob extends EventEmitter {
     }
   }
 
-  _consumeSegmentStream(seg, req, res, initialChain = Promise.resolve(), initialChunk = null) {
+  _consumeSegmentStream(seg, req, res, initialChain = Promise.resolve(), initialChunk = null, wireEnd = seg.end) {
     let writeBuffers = [];
     let bufferedBytes = 0;
     let pendingWriteBytes = 0;
@@ -2664,7 +3099,8 @@ class DownloadJob extends EventEmitter {
       if (seg.end >= 0 && seg.current > seg.end) {
         finalized = true;
         detachListeners();
-        if (usableLen < chunk.length) {
+        const shortenedBySteal = wireEnd < 0 || seg.end < wireEnd;
+        if (usableLen < chunk.length || shortenedBySteal) {
           if (res && !res.destroyed) res.destroy();
         } else {
           try { if (res && !res.destroyed) res.resume(); } catch {}
@@ -2747,7 +3183,7 @@ class DownloadJob extends EventEmitter {
           seg.end = this.totalBytes > 0 ? (this.totalBytes - 1) : -1;
           this.segments = [seg];
           if (this.status === 'downloading' && seg.status === 'downloading') {
-            workerEntry = this._consumeSegmentStream(seg, req, res);
+            workerEntry = this._consumeSegmentStream(seg, req, res, Promise.resolve(), null, seg.end);
           } else {
             try { res.destroy(); } catch {}
             try { req.destroy(); } catch {}
@@ -2807,7 +3243,7 @@ class DownloadJob extends EventEmitter {
           }
         }
       }
-      workerEntry = this._consumeSegmentStream(seg, req, res, initialChain);
+      workerEntry = this._consumeSegmentStream(seg, req, res, initialChain, null, expectedEnd);
     });
 
     this.activeWorkers.set(seg.id, { req, isDiskPaused: () => false });
@@ -2899,7 +3335,7 @@ class DownloadJob extends EventEmitter {
         }
         if (altIp) seg.ip = altIp;
         this.hedgeWins++;
-        this._consumeSegmentStream(seg, req, res, priorChain, firstSlice);
+        this._consumeSegmentStream(seg, req, res, priorChain, firstSlice, expectedEnd);
       };
 
       res.on('data', onFirstHedgeData);
@@ -2991,7 +3427,7 @@ class DownloadJob extends EventEmitter {
       this._completedSinceDecrease = 0;
       this._lastCongestionAt = Date.now();
       const targetCap = this._targetMaxConnections || this.maxConnections;
-      this.effectiveMaxConnections = Math.max(8, Math.floor((this.effectiveMaxConnections || targetCap) / 2));
+      this.effectiveMaxConnections = Math.max(Math.min(8, targetCap), Math.floor((this.effectiveMaxConnections || targetCap) / 2));
       const cooldown = (err && err.retryAfterMs) || Math.min(5000, 1000 * Math.min(seg.retries, 5));
       this._rateLimitUntil = Math.max(this._rateLimitUntil, Date.now() + cooldown);
     }
@@ -3033,9 +3469,9 @@ class DownloadJob extends EventEmitter {
       const dBytes = Math.max(0, this.downloadedBytes - this._lastTickBytes);
       const instBps = Math.round(dBytes / dt);
 
-      // 5.0s sliding byte-integral + light EWMA blend keeps speed & ETA calm and responsive
+      // Snappy 1.5s sliding byte-integral + responsive EWMA blend (matches IDM responsiveness)
       this._speedWindow.push({ bytes: dBytes, dt });
-      if (this._speedWindow.length > 10) this._speedWindow.shift();
+      if (this._speedWindow.length > 3) this._speedWindow.shift();
       let winBytes = 0;
       let winDt = 0;
       for (const s of this._speedWindow) {
@@ -3044,7 +3480,7 @@ class DownloadJob extends EventEmitter {
       }
       const winBps = winDt > 0 ? Math.round(winBytes / winDt) : instBps;
       this.currentSpeedBps = this._speedWindow.length >= 2
-        ? Math.round(winBps * 0.85 + instBps * 0.15)
+        ? Math.round(winBps * 0.60 + instBps * 0.40)
         : instBps;
       if (this.currentSpeedBps > this.peakSpeedBps) {
         this.peakSpeedBps = this.currentSpeedBps;
@@ -3142,13 +3578,15 @@ class DownloadJob extends EventEmitter {
         const idleMs = now - (seg.lastDataTime || now);
         const rem = seg.end - seg.current + 1;
 
-        // 0) Google "The Tail at Scale" Hedged Request (bounded <=8 concurrent hedges in tail zone)
+        // 0) Google "The Tail at Scale" Hedged Request (dual-guarded Tail Zone: >=85% AND <=32MB left)
         const avgSegSpeed = (activeSegs.length >= 2 && this.currentSpeedBps > 512 * 1024)
           ? (this.currentSpeedBps / activeSegs.length)
           : 0;
-        const inTailZone = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) >= 0.92;
+        const remTotal = this.totalBytes > 0 ? Math.max(0, this.totalBytes - this.downloadedBytes) : 0;
+        const inTailZone = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) >= 0.85 && remTotal <= 32 * 1024 * 1024;
+        const inFinalTail = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) >= 0.90 && remTotal <= 16 * 1024 * 1024;
         const maxHedgesAllowed = inTailZone ? 8 : 4;
-        const hedgeTrigger = (idleMs > 1500 && rem > 64 * 1024) ||
+        const hedgeTrigger = (idleMs > 3000 && rem > 64 * 1024) ||
           (inTailZone && rem > 64 * 1024 && avgSegSpeed > 0 && seg.speedBps < Math.max(64 * 1024, avgSegSpeed * 0.35));
 
         if (this.acceptRanges && !seg._hedging && hedgeTrigger &&
@@ -3156,18 +3594,19 @@ class DownloadJob extends EventEmitter {
           this._spawnHedgedRace(seg);
         }
 
-        // 1) Recycle truly silent stalled socket (> 3.5s with 0 bytes) without poisoning retries
-        if (idleMs > 3500 && rem > 0) {
+        // 1) Recycle truly silent stalled socket (Wi-Fi-safe 6.0s main body, snappy 2.2s in final 16MB tail)
+        const stallThresholdMs = inFinalTail ? 2200 : 6000;
+        if (idleMs > stallThresholdMs && rem > 0) {
           seg.lastDataTime = now;
           this.recycleCount++;
           if (w && w.req) {
-            const recycleErr = new Error('Stalled socket recycled (>3.5s idle)');
+            const recycleErr = new Error(`Stalled socket recycled (>${(stallThresholdMs / 1000).toFixed(1)}s idle)`);
             recycleErr._selfRecycled = true;
             w.req.destroy(recycleErr);
           }
           continue;
         }
-        // 2) Only recycle genuinely crippled stragglers (<32 KB/s AND <5% avg for 3.0s, max 2/tick)
+        // 2) Only recycle genuinely crippled stragglers (<32 KB/s AND <5% avg for 5.0s, max 2/tick)
         if (recycledThisTick < 2 && activeSegs.length >= 3 && this.currentSpeedBps > 2 * 1024 * 1024) {
           const crippledFloor = Math.min(32 * 1024, Math.max(8 * 1024, avgSegSpeed * 0.05));
           const threshold = medianSegSpeed > 0
@@ -3175,7 +3614,7 @@ class DownloadJob extends EventEmitter {
             : crippledFloor;
           if (rem > 1024 * 1024 && seg.speedBps < threshold) {
             seg.slowTicks = (seg.slowTicks || 0) + 1;
-            if (seg.slowTicks >= 6) {
+            if (seg.slowTicks >= 10) {
               seg.slowTicks = 0;
               recycledThisTick++;
               this.recycleCount++;
@@ -3635,6 +4074,7 @@ function netIsIp(host) {
 
 module.exports = {
   DownloadJob,
+  findNativeTurboBinary,
   isGenericFileName,
   extractGoogleDriveFileId,
   decodeRfc2047,

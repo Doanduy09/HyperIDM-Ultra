@@ -1184,12 +1184,13 @@ test('v7.7.1 regression: probe 429 Retry-After, .hyper.json.tmp resume, sub-500m
   const srv = http.createServer((req, res) => {
     const r = req.headers.range || '';
     if (req.url === '/rate429.bin') {
-      if (r === 'bytes=0-0' && probe429Left > 0) {
+      const isInitialReq = r === 'bytes=0-0' || r === 'bytes=0-';
+      if (isInitialReq && probe429Left > 0) {
         probe429Left--;
         res.writeHead(429, { 'Retry-After': '1' });
         return res.end('slow down probe');
       }
-      if (r !== 'bytes=0-0' && worker429Left > 0) {
+      if (!isInitialReq && worker429Left > 0) {
         worker429Left--;
         res.writeHead(429, { 'Retry-After': '1' });
         return res.end('slow down worker');
