@@ -20,12 +20,21 @@ on:
 
 permissions:
   contents: read
+  actions: write
+
+# One active build per ref — force-push / retag cancels the previous run cleanly.
+concurrency:
+  group: duytai-release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-macos:
     name: Build macOS Universal (.dmg)
     runs-on: macos-14
     timeout-minutes: 45
+    # GitHub macOS runners sometimes never acquire (capacity). Do not fail the whole workflow —
+    # Windows+Android (+ publish) still ship; DMG is best-effort.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v4
