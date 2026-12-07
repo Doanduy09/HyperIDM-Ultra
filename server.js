@@ -119,7 +119,7 @@ function createAndRegisterJob(opts, startImmediately = true) {
     targetUrl = syncCloud.url;
   }
   const safeHeaders = stripCrossOriginSensitiveHeaders(opts.headers || {}, opts.headersOrigin || origUrl, targetUrl);
-  const autoCategory = opts.autoCategory !== false && !opts.saveDir;
+  const autoCategory = opts.autoCategory === true || (opts.autoCategory !== false && !opts.saveDir);
   const saveDir = opts.saveDir
     ? validateSaveDir(opts.saveDir, DEFAULT_SAVE_DIR)
     : (autoCategory
@@ -675,26 +675,30 @@ function attachJobEvents(job) {
   job.on('completed', () => {
     broadcastState(true);
     scheduleSaveHistory(true);
-    if (schedulerConfig.autoAntivirusScan && job.filePath && fs.existsSync(job.filePath)) {
-      const ext = path.extname(job.filePath).toLowerCase();
-      const shouldScan = ['.exe', '.msi', '.bat', '.cmd', '.ps1', '.vbs', '.js', '.scr', '.zip', '.rar', '.7z', '.apk', '.iso'].includes(ext);
-      if (shouldScan) {
-        idmFeatures.scanAndVerifyFile(job.filePath).then((report) => {
-          const avOk = report.antivirus.scanned ? Boolean(report.antivirus.clean) : true;
-          job.idmChecksum = {
-            ...(job.idmChecksum || {}),
-            status: report.antivirus.scanned ? (avOk ? 'ok' : 'mismatch') : (job.idmChecksum?.status || 'computed'),
-            algo: report.antivirus.scanned ? 'SHA-256 + Defender' : 'SHA-256',
-            actual: report.hashes.sha256
-          };
-          broadcastState(false);
-          scheduleSaveHistory(false);
-        }).catch(() => {});
-      }
-    }
-    if (schedulerConfig.enabled && schedulerConfig.onCompleteAction && schedulerConfig.onCompleteAction !== 'none') {
-      runOnCompleteAction(job);
-    }
+    queueMicrotask(() => {
+      Promise.resolve(job._idmPostCompletePromise).catch(() => {}).then(() => {
+        if (schedulerConfig.autoAntivirusScan && job.filePath && fs.existsSync(job.filePath)) {
+          const ext = path.extname(job.filePath).toLowerCase();
+          const shouldScan = ['.exe', '.msi', '.bat', '.cmd', '.ps1', '.vbs', '.js', '.scr', '.zip', '.rar', '.7z', '.apk', '.iso'].includes(ext);
+          if (shouldScan) {
+            idmFeatures.scanAndVerifyFile(job.filePath).then((report) => {
+              const avOk = report.antivirus.scanned ? Boolean(report.antivirus.clean) : true;
+              job.idmChecksum = {
+                ...(job.idmChecksum || {}),
+                status: report.antivirus.scanned ? (avOk ? 'ok' : 'mismatch') : (job.idmChecksum?.status || 'computed'),
+                algo: report.antivirus.scanned ? 'SHA-256 + Defender' : 'SHA-256',
+                actual: report.hashes.sha256
+              };
+              broadcastState(false);
+              scheduleSaveHistory(false);
+            }).catch(() => {});
+          }
+        }
+        if (schedulerConfig.enabled && schedulerConfig.onCompleteAction && schedulerConfig.onCompleteAction !== 'none') {
+          runOnCompleteAction(job);
+        }
+      });
+    });
   });
 }
 
@@ -1058,7 +1062,7 @@ const server = http.createServer(async (req, res) => {
                             (!isGenericFileName(urlFileName) && urlFileName) ||
                             meta.fileName || body.fileName || urlFileName || '';
       const fileName = sanitizeOptionalFileName(candidateName);
-      const category = idmFeatures.categorize({ fileName, url: meta.finalUrl || rawUrl });
+      const category = idmFeatures.categorize({ fileName, url: meta.finalUrl || rawUrl, mimeType: meta.mimeType || '' });
       const isZip = /\.zip$/i.test(fileName) || /\.zip(\?|$)/i.test(meta.finalUrl || rawUrl);
       return sendJson(res, 200, {
         url: rawUrl,

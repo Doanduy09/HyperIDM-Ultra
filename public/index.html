@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Duytai Downloader v7.9.0 — Cross-Platform 64/128-Thread Engine</title>
+  <title>Duytai Downloader v7.9.1 — Cross-Platform 64/128-Thread Engine</title>
   <link rel="icon" type="image/png" href="/logo.png" />
   <style>
     :root[data-theme="light"] {
@@ -1182,7 +1182,7 @@
     <div class="menu-left">
       <div class="app-icon-badge" style="display:flex;align-items:center;gap:6px;">
         <img src="/logo.png" alt="D" style="width:18px;height:18px;border-radius:4px;" />
-        <span id="brandVersionLabel">Duytai v7.9.0</span>
+        <span id="brandVersionLabel">Duytai v7.9.1</span>
       </div>
 
       <div class="menu-wrap">
@@ -1464,7 +1464,7 @@
   <div class="modal-backdrop" id="progressModalBackdrop">
     <div class="idm-dialog">
       <div class="dialog-titlebar">
-        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.9.0</span>
+        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.9.1</span>
         <button class="dialog-close" onclick="closeProgressDialog()">✕</button>
       </div>
 
@@ -1597,7 +1597,7 @@
           </div>
           <div class="form-row">
             <label>Thư mục lưu trữ (Mặc định = Tự phân loại):</label>
-            <input type="text" id="modalSaveDirInput" placeholder="Thư mục lưu mặc định" />
+            <input type="text" id="modalSaveDirInput" placeholder="Thư mục lưu mặc định" oninput="modalDirEdited=true" />
           </div>
         </div>
         <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; align-items:end;">
@@ -1655,7 +1655,7 @@
   <div class="modal-backdrop" id="optionsModalBackdrop">
     <div class="idm-dialog" style="width: 560px;">
       <div class="dialog-titlebar">
-        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.9.0</span>
+        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.9.1</span>
         <button class="dialog-close" onclick="closeModal('optionsModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -1694,7 +1694,7 @@
   <div class="modal-backdrop" id="compareModalBackdrop">
     <div class="idm-dialog" style="width: 760px;">
       <div class="dialog-titlebar">
-        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.9.0</span>
+        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.9.1</span>
         <button class="dialog-close" onclick="closeModal('compareModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -2419,7 +2419,7 @@
       };
 
       const pct = Number(job.progress || 0).toFixed(2);
-      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.9.0`;
+      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.9.1`;
       document.getElementById('dlgUrl').textContent = job.finalUrl || job.url;
       document.getElementById('dlgFileName').textContent = `${job.fileName} (${job.saveDir || defaultSaveDir})`;
       document.getElementById('dlgStatus').textContent = statusMap[job.status] || job.status;
@@ -2840,6 +2840,7 @@
     let modalProbeTimer = null;
     let modalProbeSeq = 0;
     let modalFileEdited = false;
+    let modalDirEdited = false;
 
     function onModalQualityChange() {
       const qEl = document.getElementById('modalVideoQualitySelect');
@@ -2909,6 +2910,7 @@
     async function openAddUrlModal(prefillUrl = '', prefillFile = '', interceptMeta = null) {
       pendingInterceptMeta = interceptMeta && typeof interceptMeta === 'object' ? { ...interceptMeta } : null;
       modalFileEdited = Boolean(prefillFile);
+      modalDirEdited = false;
       const hintEl = document.getElementById('modalProbeHint');
       if (hintEl) hintEl.textContent = '';
       const qEl = document.getElementById('modalVideoQualitySelect');
@@ -2952,7 +2954,7 @@
       const qualityEl = document.getElementById('modalVideoQualitySelect');
       const videoQuality = qualityEl ? qualityEl.value : 'best';
       const rawSaveDir = document.getElementById('modalSaveDirInput').value.trim();
-      const saveDir = (rawSaveDir && rawSaveDir !== defaultSaveDir) ? rawSaveDir : undefined;
+      const saveDir = (modalDirEdited && rawSaveDir && rawSaveDir !== defaultSaveDir) ? rawSaveDir : undefined;
       const cookieRaw = document.getElementById('modalCookieInput').value.trim();
       const expectedHash = document.getElementById('modalHashInput').value.trim();
       const headers = (pendingInterceptMeta && pendingInterceptMeta.headers && typeof pendingInterceptMeta.headers === 'object')
@@ -2968,6 +2970,7 @@
         }
       }
       pendingInterceptMeta = null;
+      modalDirEdited = false;
       modalProbeSeq++;
       document.getElementById('modalUrlInput').value = '';
       document.getElementById('modalFileNameInput').value = '';
@@ -2976,7 +2979,7 @@
       const hintEl = document.getElementById('modalProbeHint');
       if (hintEl) hintEl.textContent = '';
       closeModal('addUrlModalBackdrop');
-      const jobPayload = { url, fileName, maxConnections, videoQuality, headers, expectedHash };
+      const jobPayload = { url, fileName, maxConnections, videoQuality, headers, expectedHash, autoCategory: !saveDir };
       if (saveDir) jobPayload.saveDir = saveDir;
       if (headersOrigin) jobPayload.headersOrigin = headersOrigin;
       await createJob(jobPayload);

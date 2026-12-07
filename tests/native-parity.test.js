@@ -520,4 +520,107 @@ test('v7.9.0 HyperSaturation: HTTP/1.1 Keep-Alive reuse > 0, Buffer-Then-CAS Hed
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test('v7.9.1 redirect filename resolution: .../cursor/latest -> 302 -> .exe resolves true name & relocates to Programs in both Go and JS', async () => {
+  const prevDisable = process.env.DUYTAI_DISABLE_NATIVE;
+  const baseDir = makeTempDir('duytai-v791-redir-');
+  const payload = makePayload(512 * 1024);
+  const expectedSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+  const srv = await startTestServer(payload, {
+    onRequest(req, res) {
+      if (req.url === '/updates/download/golden/win32-x64-user/cursor/latest') {
+        res.writeHead(302, { Location: `/production/hash123/GrokBuildUserSetup-x64-3.33.23.exe` });
+        res.end();
+        return true;
+      }
+      if (req.url === '/production/hash123/GrokBuildUserSetup-x64-3.33.23.exe') {
+        const range = req.headers['range'];
+        if (range && range.startsWith('bytes=')) {
+          const [sStr, eStr] = range.slice(6).split('-');
+          const start = parseInt(sStr, 10) || 0;
+          const end = eStr ? Math.min(payload.length - 1, parseInt(eStr, 10)) : payload.length - 1;
+          const slice = payload.subarray(start, end + 1);
+          res.writeHead(206, {
+            'Content-Type': 'application/x-msdos-program',
+            'Content-Length': slice.length,
+            'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+            'Accept-Ranges': 'bytes'
+          });
+          res.end(slice);
+          return true;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/x-msdos-program',
+          'Content-Length': payload.length,
+          'Accept-Ranges': 'bytes'
+        });
+        res.end(payload);
+        return true;
+      }
+      if (req.url === '/blob/grok-v3.33.23') {
+        res.writeHead(200, {
+          'Content-Type': 'application/x-msdos-program',
+          'Content-Length': payload.length
+        });
+        res.end(payload);
+        return true;
+      }
+      return false;
+    }
+  });
+
+  try {
+    const latestUrl = `http://127.0.0.1:${srv.port}/updates/download/golden/win32-x64-user/cursor/latest`;
+
+    // A) Option 2 Native Go Turbo: starts in General with generic fileName='latest' -> resolves .exe -> relocates to Programs!
+    delete process.env.DUYTAI_DISABLE_NATIVE;
+    const generalDirA = path.join(baseDir, 'General');
+    const goJob = new DownloadJob({
+      url: latestUrl,
+      saveDir: generalDirA,
+      fileName: 'latest',
+      maxConnections: 4
+    });
+    idmFeatures.attachIdmFeatures(goJob, { baseDir, autoCategory: true, verify: false });
+    assert.equal(await (goJob.start(), waitForTerminal(goJob, 15000)), 'completed');
+    await goJob._idmPostCompletePromise;
+    assert.equal(goJob.fileName, 'GrokBuildUserSetup-x64-3.33.23.exe');
+    assert.equal(path.basename(path.dirname(goJob.filePath)), 'Programs');
+    assert.equal(crypto.createHash('sha256').update(await fsp.readFile(goJob.filePath)).digest('hex'), expectedSha);
+
+    // B) Option 1 Pure-JS Fallback: exact parity + versioned extensionless MIME `.exe` append
+    process.env.DUYTAI_DISABLE_NATIVE = '1';
+    const jsBase = makeTempDir('duytai-v791-js-');
+    try {
+      const jsJob = new DownloadJob({
+        url: latestUrl,
+        saveDir: path.join(jsBase, 'General'),
+        fileName: 'latest',
+        maxConnections: 4
+      });
+      idmFeatures.attachIdmFeatures(jsJob, { baseDir: jsBase, autoCategory: true, verify: false });
+      assert.equal(await (jsJob.start(), waitForTerminal(jsJob, 15000)), 'completed');
+      await jsJob._idmPostCompletePromise;
+      assert.equal(jsJob.fileName, 'GrokBuildUserSetup-x64-3.33.23.exe');
+      assert.equal(path.basename(path.dirname(jsJob.filePath)), 'Programs');
+      assert.equal(crypto.createHash('sha256').update(await fsp.readFile(jsJob.filePath)).digest('hex'), expectedSha);
+
+      const mimeJob = new DownloadJob({
+        url: `http://127.0.0.1:${srv.port}/blob/grok-v3.33.23`,
+        saveDir: jsBase,
+        maxConnections: 2
+      });
+      assert.equal(await (mimeJob.start(), waitForTerminal(mimeJob, 15000)), 'completed');
+      assert.equal(mimeJob.fileName, 'grok-v3.33.23.exe');
+    } finally {
+      fs.rmSync(jsBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  } finally {
+    if (prevDisable !== undefined) process.env.DUYTAI_DISABLE_NATIVE = prevDisable;
+    else delete process.env.DUYTAI_DISABLE_NATIVE;
+    await srv.close();
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
 // [/VERIFIED-GOLDEN]

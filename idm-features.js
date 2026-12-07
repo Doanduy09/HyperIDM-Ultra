@@ -128,7 +128,7 @@ async function uniquePath(p) {
  */
 async function relocateToCategory(job, baseDir) {
   if (!job.filePath || !fs.existsSync(job.filePath)) return null;
-  const category = categorize({ fileName: job.fileName || path.basename(job.filePath), url: job.url, mimeType: job.mimeType });
+  const category = categorize({ fileName: job.fileName || path.basename(job.filePath), url: job.finalUrl || job.url, mimeType: job.mimeType });
   const curDir = path.resolve(path.dirname(job.filePath));
   const base = path.resolve(baseDir);
   const targetDir = path.join(base, category);
@@ -799,27 +799,30 @@ function attachIdmFeatures(job, { baseDir, autoCategory = true, verify = true, e
   };
   job.on('update', onUpdate);
 
-  const onCompleted = async () => {
-    try {
-      if (verify) {
-        if (!lookupDone) lookupDone = resolveExpectation().catch(() => {});
-        await lookupDone;
-        const algo = expectation ? expectation.algo : (alwaysHash ? 'sha256' : null);
-        if (algo && job.filePath && fs.existsSync(job.filePath)) {
-          job.idmChecksum = { ...job.idmChecksum, status: 'verifying', algo };
-          job.emit('update', job.toJSON());
-          const t0 = Date.now();
-          const size = (await fsp.stat(job.filePath)).size;
-          const actual = hasher ? await hasher.finalize(size) : (await hashFile(job.filePath, [algo]))[algo];
-          const ok = expectation ? actual === expectation.hex : null;
-          job.idmChecksum = { ...job.idmChecksum, actual, status: ok === null ? 'computed' : (ok ? 'ok' : 'mismatch'), ms: Date.now() - t0 };
+  const onCompleted = () => {
+    job._idmPostCompletePromise = (async () => {
+      try {
+        if (verify) {
+          if (!lookupDone) lookupDone = resolveExpectation().catch(() => {});
+          await lookupDone;
+          const algo = expectation ? expectation.algo : (alwaysHash ? 'sha256' : null);
+          if (algo && job.filePath && fs.existsSync(job.filePath)) {
+            job.idmChecksum = { ...job.idmChecksum, status: 'verifying', algo };
+            job.emit('update', job.toJSON());
+            const t0 = Date.now();
+            const size = (await fsp.stat(job.filePath)).size;
+            const actual = hasher ? await hasher.finalize(size) : (await hashFile(job.filePath, [algo]))[algo];
+            const ok = expectation ? actual === expectation.hex : null;
+            job.idmChecksum = { ...job.idmChecksum, actual, status: ok === null ? 'computed' : (ok ? 'ok' : 'mismatch'), ms: Date.now() - t0 };
+          }
         }
+        if (autoCategory && baseDir) job.idmCategory = await relocateToCategory(job, baseDir);
+      } catch (e) {
+        job.idmChecksum = { ...job.idmChecksum, status: 'error', error: e.message };
       }
-      if (autoCategory && baseDir) job.idmCategory = await relocateToCategory(job, baseDir);
-    } catch (e) {
-      job.idmChecksum = { ...job.idmChecksum, status: 'error', error: e.message };
-    }
-    job.emit('update', job.toJSON());
+      job.emit('update', job.toJSON());
+    })();
+    return job._idmPostCompletePromise;
   };
   job.on('completed', onCompleted);
 

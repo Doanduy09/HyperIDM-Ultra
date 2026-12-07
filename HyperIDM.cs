@@ -28,9 +28,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
 [assembly: AssemblyTrademark("Duytai")]
-[assembly: AssemblyVersion("7.9.0.0")]
-[assembly: AssemblyFileVersion("7.9.0.0")]
-[assembly: AssemblyInformationalVersion("7.9.0")]
+[assembly: AssemblyVersion("7.9.1.0")]
+[assembly: AssemblyFileVersion("7.9.1.0")]
+[assembly: AssemblyInformationalVersion("7.9.1")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDM
@@ -462,7 +462,30 @@ namespace HyperIDM
                 if (Array.IndexOf(invalid, c) >= 0) sb.Append('_');
                 else sb.Append(c);
             }
-            return sb.ToString().Trim();
+            return sb.ToString().Trim().TrimEnd('.', ' ');
+        }
+
+        private static readonly Regex GenericFileNameRe = new Regex(
+            @"^(?:(?:download|downloading|download_file|uc|export|file|attachment|index|videoplayback)(?:\.(?:bin|php|html?|aspx?|jsp|cgi|tmp))?|latest|release|releases|stable|beta|nightly|canary|insiders?|current|installer|setup|update|updates|get|fetch|redirect|asset|artifact|raw|blob|default)$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex RealFileExtRe = new Regex(
+            @"^\.(?:[a-z][a-z0-9]{0,7}|7z|3gp|3g2|r\d{2,3}|\d{3})$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        public static bool IsGenericFileName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return true;
+            string b = Path.GetFileName(name.Trim().Replace('\\', '/'));
+            if (string.IsNullOrEmpty(b) || b == "." || b == "/") return true;
+            return GenericFileNameRe.IsMatch(b);
+        }
+
+        public static bool HasRealExtension(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string ext = Path.GetExtension(name.Trim());
+            return !string.IsNullOrEmpty(ext) && RealFileExtRe.IsMatch(ext);
         }
 
         public static string GuessFileName(string url)
@@ -5267,6 +5290,7 @@ namespace HyperIDM
 
         private bool userEditedFileName = false;
         private bool userEditedSaveDir = false;
+        private bool probeUpdatedFileName = false;
         private bool programmaticUpdate = false;
         private bool probedHasQualities = false;
 
@@ -5290,7 +5314,7 @@ namespace HyperIDM
             if (!string.IsNullOrEmpty(suggestedFileName))
             {
                 txtFileName.Text = suggestedFileName;
-                userEditedFileName = true;
+                userEditedFileName = !IdmFormat.IsGenericFileName(suggestedFileName) && IdmFormat.HasRealExtension(suggestedFileName);
             }
             if (!string.IsNullOrEmpty(preferredQuality) && cmbQuality != null)
             {
@@ -5698,6 +5722,7 @@ namespace HyperIDM
             string url = (txtUrl.Text ?? "").Trim();
             if (!userEditedFileName)
             {
+                probeUpdatedFileName = false;
                 programmaticUpdate = true;
                 txtFileName.Text = IdmFormat.GuessFileName(url);
                 programmaticUpdate = false;
@@ -5737,6 +5762,7 @@ namespace HyperIDM
                     long totalBytes = TrayAgentContext.GetDictLong(d, "totalBytes", 0);
                     bool acceptRanges = TrayAgentContext.GetDictBool(d, "acceptRanges", false);
                     string srvName = TrayAgentContext.GetDictString(d, "fileName") ?? "";
+                    string probedFinalUrl = TrayAgentContext.GetDictString(d, "finalUrl") ?? urlToProbe;
                     bool isZip = TrayAgentContext.GetDictBool(d, "isZip", false);
                     string resolverType = TrayAgentContext.GetDictString(d, "resolverType") ?? "";
 
@@ -5785,8 +5811,9 @@ namespace HyperIDM
                                 targetName = targetName.Substring(0, targetName.Length - 4) + ".m4a";
                             }
                             txtFileName.Text = targetName;
+                            probeUpdatedFileName = true;
                             programmaticUpdate = false;
-                            UpdateCategoryAndDir(urlToProbe, txtFileName.Text);
+                            UpdateCategoryAndDir(probedFinalUrl, txtFileName.Text);
                         }
 
                         if (probedChoices.Count > 0)
@@ -5859,6 +5886,12 @@ namespace HyperIDM
             }
 
             string fileName = IdmFormat.SanitizeFileName((txtFileName.Text ?? "").Trim());
+            bool sendExplicitFileName = !string.IsNullOrEmpty(fileName) && (
+                userEditedFileName ||
+                probeUpdatedFileName ||
+                (!IdmFormat.IsGenericFileName(fileName) && IdmFormat.HasRealExtension(fileName))
+            );
+            bool customSaveDir = userEditedSaveDir;
             string saveDir = (txtSaveDir.Text ?? "").Trim();
             if (string.IsNullOrEmpty(saveDir)) saveDir = TrayAgentContext.GetBaseDownloadDir();
 
@@ -5871,17 +5904,24 @@ namespace HyperIDM
             {
                 string errorMsg = null;
                 string createdJobId = null;
-                string createdFileName = fileName;
+                string createdFileName = sendExplicitFileName ? fileName : "";
                 try
                 {
                     agent.EnsureServerRunningSync(4000);
-                    Directory.CreateDirectory(saveDir);
+                    if (customSaveDir) Directory.CreateDirectory(saveDir);
 
                     Dictionary<string, object> payload = new Dictionary<string, object>();
                     payload["url"] = url;
-                    if (!string.IsNullOrEmpty(fileName)) payload["fileName"] = fileName;
-                    payload["saveDir"] = saveDir;
-                    payload["autoCategory"] = false;
+                    if (sendExplicitFileName) payload["fileName"] = fileName;
+                    if (customSaveDir)
+                    {
+                        payload["saveDir"] = saveDir;
+                        payload["autoCategory"] = false;
+                    }
+                    else
+                    {
+                        payload["autoCategory"] = true;
+                    }
                     payload["maxConnections"] = threads;
                     payload["videoQuality"] = qualityKey;
                     if (queueForLater) payload["paused"] = true;

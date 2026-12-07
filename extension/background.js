@@ -130,7 +130,7 @@ async function buildHeaders(url, referrer, cookieStoreId) {
 
 function isGenericName(name) {
   if (!name || typeof name !== 'string') return true;
-  return /^(?:download|downloading|uc|export|file|attachment|index|videoplayback)(?:\.[a-z0-9]{1,5})?$/i.test(name.trim());
+  return /^(?:(?:download|downloading|download_file|uc|export|file|attachment|index|videoplayback)(?:\.(?:bin|php|html?|aspx?|jsp|cgi|tmp))?|latest|release|releases|stable|beta|nightly|canary|insiders?|current|installer|setup|update|updates|get|fetch|redirect|asset|artifact|raw|blob|default)$/i.test(name.trim());
 }
 
 async function sendToDuytai(url, { referrer, fileName, source = 'Browser Extension', direct = false, cookieStoreId, videoQuality = '' } = {}) {

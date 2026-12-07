@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -261,6 +262,91 @@ func TestTurboSpeedLimiterAndNonRange200(t *testing.T) {
 	}
 	if elapsed < 180*time.Millisecond {
 		t.Fatalf("speed limiter did not throttle transfer: elapsed=%v", elapsed)
+	}
+}
+
+func TestTurboRedirectFilenameAndMimeFallback(t *testing.T) {
+	payload := makePayload(256*1024, 42)
+	wantHash := sha256.Sum256(payload)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/updates/download/golden/win32-x64-user/cursor/latest":
+			http.Redirect(w, r, srvURL+"/production/abc/GrokBuildUserSetup-x64-3.33.23.exe", http.StatusFound)
+			return
+		case "/production/abc/GrokBuildUserSetup-x64-3.33.23.exe":
+			w.Header().Set("Content-Type", "application/x-msdos-program")
+			w.Header().Set("Accept-Ranges", "bytes")
+			http.ServeContent(w, r, "GrokBuildUserSetup-x64-3.33.23.exe", time.Now(), bytes.NewReader(payload))
+			return
+		case "/blob/grok-v3.33.23":
+			w.Header().Set("Content-Type", "application/x-msdos-program")
+			w.Header().Set("Accept-Ranges", "bytes")
+			http.ServeContent(w, r, "", time.Now(), bytes.NewReader(payload))
+			return
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	// 1) Redirect slug `latest` passed as FileName MUST resolve to GrokBuildUserSetup-x64-3.33.23.exe
+	dir := t.TempDir()
+	em1 := newEmitter()
+	eng1 := newTurboEngine(StartConfig{
+		ID:             "redir-latest-1",
+		URL:            srvURL + "/updates/download/golden/win32-x64-user/cursor/latest",
+		SaveDir:        dir,
+		FileName:       "latest",
+		MaxConnections: 4,
+	}, em1)
+	code1 := eng1.Run()
+	em1.Close()
+	if code1 != 0 {
+		t.Fatalf("redirect download failed with exit %d", code1)
+	}
+	if eng1.fileName != "GrokBuildUserSetup-x64-3.33.23.exe" {
+		t.Fatalf("expected GrokBuildUserSetup-x64-3.33.23.exe, got %q", eng1.fileName)
+	}
+	got, err := os.ReadFile(eng1.filePath)
+	if err != nil || sha256.Sum256(got) != wantHash {
+		t.Fatalf("redirected file content mismatch")
+	}
+
+	// 2) Extensionless versioned URL `/blob/grok-v3.33.23` with application/x-msdos-program MUST append `.exe`
+	em2 := newEmitter()
+	eng2 := newTurboEngine(StartConfig{
+		ID:             "mime-ver-2",
+		URL:            srvURL + "/blob/grok-v3.33.23",
+		SaveDir:        dir,
+		MaxConnections: 4,
+	}, em2)
+	code2 := eng2.Run()
+	em2.Close()
+	if code2 != 0 {
+		t.Fatalf("versioned MIME download failed with exit %d", code2)
+	}
+	if eng2.fileName != "grok-v3.33.23.exe" {
+		t.Fatalf("expected grok-v3.33.23.exe, got %q", eng2.fileName)
+	}
+
+	// 3) Security sanitization: path traversal & Windows reserved device stems
+	if got := sanitizeFileName("../../evil.exe"); got != "evil.exe" {
+		t.Fatalf("traversal sanitize failed: %q", got)
+	}
+	if got := sanitizeFileName("CON.exe"); got != "_CON.exe" {
+		t.Fatalf("reserved device sanitize failed: %q", got)
+	}
+	if got := sanitizeFileName("foo.exe. "); got != "foo.exe" {
+		t.Fatalf("trailing dot/space sanitize failed: %q", got)
+	}
+	if hasRealFileExt("grok-v3.33.23") {
+		t.Fatalf("numeric version suffix .23 must not count as real file extension")
+	}
+	if !hasRealFileExt("archive.7z") || !hasRealFileExt("installer.exe") {
+		t.Fatalf("valid extensions .7z / .exe must count as real file extensions")
 	}
 }
 // [/VERIFIED-GOLDEN]

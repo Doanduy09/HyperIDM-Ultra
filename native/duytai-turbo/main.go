@@ -28,7 +28,7 @@ import (
 
 const (
 	turboProtoVersion = 1
-	turboAppVersion   = "7.9.0"
+	turboAppVersion   = "7.9.1"
 	defaultUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	sparseThreshold   = 32 * 1024 * 1024
 	writeCoalesceSize = 1024 * 1024
@@ -565,19 +565,108 @@ func (e *TurboEngine) buildRequest(ctx context.Context, targetURL string, rangeS
 }
 
 var (
-	reContentRange = regexp.MustCompile(`(?i)^bytes\s+(\d+)-(\d+)/(\d+|\*)$`)
-	reFnStar       = regexp.MustCompile(`(?i)filename\*=(?:UTF-8|utf-8|ISO-8859-1|US-ASCII)?''"?([^";\r\n]+)"?`)
-	reFnPlain      = regexp.MustCompile(`(?i)filename="?([^";\r\n]+)"?`)
-	reBadNameChars = regexp.MustCompile(`[<>:"/\\|?\x00-\x1F\x{202A}-\x{202E}\x{2066}-\x{2069}]`)
-	reGenericName  = regexp.MustCompile(`(?i)^(?:download|downloading|uc|export|file|attachment|index|videoplayback)(?:\.[a-z0-9]{1,5})?$`)
+	reContentRange      = regexp.MustCompile(`(?i)^bytes\s+(\d+)-(\d+)/(\d+|\*)$`)
+	reFnStar            = regexp.MustCompile(`(?i)filename\*=(?:UTF-8|utf-8|ISO-8859-1|US-ASCII)?''"?([^";\r\n]+)"?`)
+	reFnPlain           = regexp.MustCompile(`(?i)filename="?([^";\r\n]+)"?`)
+	reBadNameChars      = regexp.MustCompile(`[<>:"/\\|?\x00-\x1F\x{202A}-\x{202E}\x{2066}-\x{2069}]`)
+	reGenericName       = regexp.MustCompile(`(?i)^(?:(?:download|downloading|download_file|uc|export|file|attachment|index|videoplayback)(?:\.(?:bin|php|html?|aspx?|jsp|cgi|tmp))?|latest|release|releases|stable|beta|nightly|canary|insiders?|current|installer|setup|update|updates|get|fetch|redirect|asset|artifact|raw|blob|default)$`)
+	reRealFileExt       = regexp.MustCompile(`(?i)^\.(?:[a-z][a-z0-9]{0,7}|7z|3gp|3g2|r\d{2,3}|\d{3})$`)
+	reWinReservedStem   = regexp.MustCompile(`(?i)^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$`)
 )
 
 func isGenericName(name string) bool {
-	base := strings.TrimSpace(filepath.Base(name))
+	base := strings.TrimSpace(filepath.Base(strings.ReplaceAll(name, "\\", "/")))
 	if base == "" || base == "." || base == "/" {
 		return true
 	}
 	return reGenericName.MatchString(base)
+}
+
+func hasRealFileExt(name string) bool {
+	ext := filepath.Ext(strings.TrimSpace(name))
+	if ext == "" {
+		return false
+	}
+	return reRealFileExt.MatchString(ext)
+}
+
+func mimeToExt(contentType string) string {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	switch ct {
+	case "application/x-msdos-program", "application/x-msdownload", "application/vnd.microsoft.portable-executable", "application/x-dosexec", "application/exe", "application/x-exe":
+		return ".exe"
+	case "application/x-msi", "application/msi":
+		return ".msi"
+	case "application/x-apple-diskimage":
+		return ".dmg"
+	case "application/vnd.android.package-archive":
+		return ".apk"
+	case "application/x-debian-package", "application/vnd.debian.binary-package":
+		return ".deb"
+	case "application/x-rpm":
+		return ".rpm"
+	case "application/zip", "application/x-zip-compressed":
+		return ".zip"
+	case "application/x-7z-compressed":
+		return ".7z"
+	case "application/x-rar-compressed", "application/vnd.rar":
+		return ".rar"
+	case "application/gzip", "application/x-gzip":
+		return ".gz"
+	case "application/x-xz":
+		return ".xz"
+	case "application/x-bzip2":
+		return ".bz2"
+	case "application/zstd":
+		return ".zst"
+	case "application/x-tar":
+		return ".tar"
+	case "application/x-iso9660-image":
+		return ".iso"
+	case "application/pdf":
+		return ".pdf"
+	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+		return ".docx"
+	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+		return ".xlsx"
+	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+		return ".pptx"
+	case "video/mp4":
+		return ".mp4"
+	case "video/x-matroska":
+		return ".mkv"
+	case "video/webm":
+		return ".webm"
+	case "video/quicktime":
+		return ".mov"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/mp4":
+		return ".m4a"
+	case "audio/flac":
+		return ".flac"
+	case "audio/wav", "audio/x-wav":
+		return ".wav"
+	case "audio/ogg":
+		return ".ogg"
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "image/svg+xml":
+		return ".svg"
+	case "image/avif":
+		return ".avif"
+	default:
+		return ""
+	}
 }
 
 func sanitizeFileName(name string) string {
@@ -586,14 +675,54 @@ func sanitizeFileName(name string) string {
 		return ""
 	}
 	name = strings.ReplaceAll(name, "\\", "/")
-	name = filepath.Base(name)
+	if idx := strings.LastIndexByte(name, '/'); idx >= 0 {
+		name = name[idx+1:]
+	}
 	name = reBadNameChars.ReplaceAllString(name, "_")
 	name = strings.TrimSpace(name)
+	name = strings.TrimRight(name, ". ")
 	// Reject dot-only components (".", "..", "...") that can escape saveDir via filepath.Join.
 	if name == "" || strings.Trim(name, ". ") == "" {
 		return ""
 	}
+	// Guard Windows reserved device names (CON, NUL, PRN, AUX, COM1-9, LPT1-9) even with extensions (e.g. CON.exe).
+	stem := name
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	if reWinReservedStem.MatchString(strings.TrimSpace(stem)) {
+		name = "_" + name
+	}
 	return name
+}
+
+func extractURLFileName(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	for _, key := range []string{"filename", "file", "name"} {
+		if v := strings.TrimSpace(q.Get(key)); v != "" {
+			if unesc, uerr := url.QueryUnescape(strings.ReplaceAll(v, "+", "%2B")); uerr == nil {
+				v = unesc
+			}
+			if clean := sanitizeFileName(v); clean != "" && !isGenericName(clean) {
+				return clean
+			}
+		}
+	}
+	rawPath := strings.TrimRight(u.Path, "/")
+	if rawPath == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(rawPath, '/'); idx >= 0 {
+		rawPath = rawPath[idx+1:]
+	}
+	if unesc, uerr := url.PathUnescape(rawPath); uerr == nil {
+		rawPath = unesc
+	}
+	return sanitizeFileName(rawPath)
 }
 
 func ensureInsideDir(dir, candidate string) bool {
@@ -1332,8 +1461,10 @@ func (e *TurboEngine) startInitialRequest() (*http.Response, int64, context.Canc
 		}
 		e.serverHeader = fmt.Sprintf("%s (Native Turbo %s)", srv, resp.Proto)
 
-		if fn := parseContentDispositionFilename(resp.Header.Get("Content-Disposition")); fn != "" && (e.fileName == "" || isGenericName(e.fileName)) {
-			e.fileName = fn
+		if fn := parseContentDispositionFilename(resp.Header.Get("Content-Disposition")); fn != "" && !isGenericName(fn) {
+			if e.fileName == "" || isGenericName(e.fileName) || (!hasRealFileExt(e.fileName) && hasRealFileExt(fn)) {
+				e.fileName = fn
+			}
 		}
 
 		var wireEnd int64 = -1
@@ -2263,20 +2394,42 @@ func (e *TurboEngine) Run() int {
 		return 1
 	}
 
-	e.fileName = sanitizeFileName(e.fileName)
-	if e.fileName == "" {
-		if u, uerr := url.Parse(e.finalURL); uerr == nil {
-			base := sanitizeFileName(filepath.Base(u.Path))
-			if base != "" {
-				e.fileName = base
+	explicitPath := e.filePath != ""
+	if !explicitPath {
+		e.fileName = sanitizeFileName(e.fileName)
+		finalFn := extractURLFileName(e.finalURL)
+		origFn := extractURLFileName(e.cfg.URL)
+		if e.fileName == "" || isGenericName(e.fileName) {
+			if finalFn != "" && !isGenericName(finalFn) {
+				e.fileName = finalFn
+			} else if origFn != "" && !isGenericName(origFn) {
+				e.fileName = origFn
+			} else if finalFn != "" {
+				e.fileName = finalFn
+			} else if e.fileName == "" && origFn != "" {
+				e.fileName = origFn
 			}
+		} else if !hasRealFileExt(e.fileName) && finalFn != "" && !isGenericName(finalFn) && hasRealFileExt(finalFn) && strings.EqualFold(e.fileName, origFn) {
+			// Caller forwarded the extensionless redirect slug from original URL while server redirected to a concrete filename (e.g. .../latest -> ...Setup.exe).
+			e.fileName = finalFn
 		}
 		if e.fileName == "" {
-			e.fileName = fmt.Sprintf("download_%d.bin", time.Now().UnixMilli())
+			ext := mimeToExt(e.mimeType)
+			if ext == "" {
+				ext = ".bin"
+			}
+			e.fileName = fmt.Sprintf("download_%d%s", time.Now().UnixMilli(), ext)
+		} else if !hasRealFileExt(e.fileName) {
+			if ext := mimeToExt(e.mimeType); ext != "" {
+				e.fileName = sanitizeFileName(e.fileName + ext)
+			}
+		}
+	} else {
+		e.fileName = sanitizeFileName(e.fileName)
+		if e.fileName == "" {
+			e.fileName = filepath.Base(e.filePath)
 		}
 	}
-
-	explicitPath := e.filePath != ""
 	if !explicitPath {
 		if err := os.MkdirAll(e.cfg.SaveDir, 0o755); err != nil {
 			_ = resp0.Body.Close()

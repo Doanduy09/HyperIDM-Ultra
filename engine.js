@@ -100,13 +100,111 @@ function findNativeTurboBinary() {
   return '';
 }
 
-const GENERIC_FILENAME_RE = /^(?:download|downloading|uc|export|file|attachment|index|videoplayback)(?:\.[a-z0-9]{1,5})?$/i;
+const GENERIC_FILENAME_RE = /^(?:(?:download|downloading|download_file|uc|export|file|attachment|index|videoplayback)(?:\.(?:bin|php|html?|aspx?|jsp|cgi|tmp))?|latest|release|releases|stable|beta|nightly|canary|insiders?|current|installer|setup|update|updates|get|fetch|redirect|asset|artifact|raw|blob|default)$/i;
+const REAL_FILE_EXT_RE = /^\.(?:[a-z][a-z0-9]{0,7}|7z|3gp|3g2|r\d{2,3}|\d{3})$/i;
+const WIN_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+const MIME_TO_EXT_MAP = {
+  'application/x-msdos-program': '.exe',
+  'application/x-msdownload': '.exe',
+  'application/vnd.microsoft.portable-executable': '.exe',
+  'application/x-dosexec': '.exe',
+  'application/exe': '.exe',
+  'application/x-exe': '.exe',
+  'application/x-msi': '.msi',
+  'application/msi': '.msi',
+  'application/x-apple-diskimage': '.dmg',
+  'application/vnd.android.package-archive': '.apk',
+  'application/x-debian-package': '.deb',
+  'application/vnd.debian.binary-package': '.deb',
+  'application/x-rpm': '.rpm',
+  'application/zip': '.zip',
+  'application/x-zip-compressed': '.zip',
+  'application/x-7z-compressed': '.7z',
+  'application/x-rar-compressed': '.rar',
+  'application/vnd.rar': '.rar',
+  'application/gzip': '.gz',
+  'application/x-gzip': '.gz',
+  'application/x-xz': '.xz',
+  'application/x-bzip2': '.bz2',
+  'application/zstd': '.zst',
+  'application/x-tar': '.tar',
+  'application/x-iso9660-image': '.iso',
+  'application/pdf': '.pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'video/mp4': '.mp4',
+  'video/x-matroska': '.mkv',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'audio/mpeg': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/flac': '.flac',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/ogg': '.ogg',
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/svg+xml': '.svg',
+  'image/avif': '.avif'
+};
 
 function isGenericFileName(name) {
   if (!name || typeof name !== 'string') return true;
-  const base = path.basename(name.trim());
+  const base = path.posix.basename(name.trim().replace(/\\/g, '/'));
   if (!base || base === '.' || base === '/') return true;
   return GENERIC_FILENAME_RE.test(base);
+}
+
+function hasRealFileExt(name) {
+  if (!name || typeof name !== 'string') return false;
+  const ext = path.extname(name.trim());
+  return Boolean(ext && REAL_FILE_EXT_RE.test(ext));
+}
+
+function mimeToExt(contentType) {
+  const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+  return MIME_TO_EXT_MAP[ct] || '';
+}
+
+function sanitizeDownloadFileName(name) {
+  if (!name || typeof name !== 'string') return '';
+  let clean = name.trim().replace(/\\/g, '/');
+  const slashIdx = clean.lastIndexOf('/');
+  if (slashIdx >= 0) clean = clean.slice(slashIdx + 1);
+  clean = clean.replace(/[<>:"/\\|?*\x00-\x1F\u202A-\u202E\u2066-\u2069]/g, '_').trim();
+  clean = clean.replace(/[. ]+$/, '');
+  if (!clean || /^[. ]+$/.test(clean)) return '';
+  const dotIdx = clean.indexOf('.');
+  const stem = (dotIdx >= 0 ? clean.slice(0, dotIdx) : clean).trim();
+  if (WIN_RESERVED_STEM_RE.test(stem)) clean = `_${clean}`;
+  return clean;
+}
+
+function extractUrlFileName(urlStr) {
+  try {
+    const u = new URL(String(urlStr || '').trim());
+    for (const key of ['filename', 'file', 'name']) {
+      const qv = u.searchParams.get(key);
+      if (qv) {
+        let dec = qv;
+        try { dec = decodeURIComponent(qv.replace(/\+/g, '%2B')); } catch {}
+        const clean = sanitizeDownloadFileName(dec);
+        if (clean && !isGenericFileName(clean)) return clean;
+      }
+    }
+    const trimmedPath = u.pathname.replace(/\/+$/, '');
+    if (!trimmedPath) return '';
+    const lastSeg = trimmedPath.slice(trimmedPath.lastIndexOf('/') + 1);
+    let dec = lastSeg;
+    try { dec = decodeURIComponent(lastSeg); } catch {}
+    return sanitizeDownloadFileName(dec);
+  } catch {
+    return '';
+  }
 }
 
 function extractGoogleDriveFileId(urlStr) {
@@ -819,15 +917,34 @@ class DownloadJob extends EventEmitter {
           return;
         }
 
-        const isCurrentGeneric = isGenericFileName(this.fileName);
-        if (!this.fileName || isCurrentGeneric) {
-          if (meta.fileName && !isGenericFileName(meta.fileName)) {
-            this.fileName = meta.fileName;
-          } else if (!this.fileName || isCurrentGeneric) {
-            this.fileName = meta.fileName || this._inferFileName(this.finalUrl);
+        if (!this.filePath) {
+          this.fileName = this._sanitizeFileName(this.fileName);
+          const cdFn = this._sanitizeFileName(meta.fileName || '');
+          const finalFn = extractUrlFileName(this.finalUrl);
+          const origFn = extractUrlFileName(this.url);
+          if (cdFn && !isGenericFileName(cdFn) && (!this.fileName || isGenericFileName(this.fileName) || (!hasRealFileExt(this.fileName) && hasRealFileExt(cdFn)))) {
+            this.fileName = cdFn;
           }
-        } else if (meta.fileName && !isGenericFileName(meta.fileName) && !path.extname(this.fileName) && path.extname(meta.fileName)) {
-          this.fileName = `${this.fileName}${path.extname(meta.fileName)}`;
+          if (!this.fileName || isGenericFileName(this.fileName)) {
+            if (cdFn && !isGenericFileName(cdFn)) {
+              this.fileName = cdFn;
+            } else if (finalFn && !isGenericFileName(finalFn)) {
+              this.fileName = finalFn;
+            } else if (origFn && !isGenericFileName(origFn)) {
+              this.fileName = origFn;
+            } else {
+              this.fileName = cdFn || finalFn || origFn || this._inferFileName(this.finalUrl);
+            }
+          } else if (!hasRealFileExt(this.fileName) && finalFn && !isGenericFileName(finalFn) && hasRealFileExt(finalFn) && this.fileName.toLowerCase() === origFn.toLowerCase()) {
+            this.fileName = finalFn;
+          }
+          if (!this.fileName) {
+            const ext = mimeToExt(this.mimeType) || '.bin';
+            this.fileName = `download_${Date.now()}${ext}`;
+          } else if (!hasRealFileExt(this.fileName)) {
+            const ext = mimeToExt(this.mimeType);
+            if (ext) this.fileName = this._sanitizeFileName(`${this.fileName}${ext}`);
+          }
         }
         if (this._skipUniqueResolve && this.filePath) {
           RESERVED_TARGET_PATHS.set(this.filePath.toLowerCase(), this.id);
@@ -2482,15 +2599,26 @@ class DownloadJob extends EventEmitter {
 
         this.headers = activeHeaders;
         this._headersOrigin = safeUrlOrigin(targetUrl);
+        const resolvedMime = res.headers['content-type'] || 'application/octet-stream';
+        let resolvedFn = this._sanitizeFileName(fileName);
+        if (!resolvedFn || isGenericFileName(resolvedFn)) {
+          const urlFn = extractUrlFileName(targetUrl);
+          if (urlFn && !isGenericFileName(urlFn)) resolvedFn = urlFn;
+          else if (!resolvedFn && urlFn) resolvedFn = urlFn;
+        }
+        if (resolvedFn && !hasRealFileExt(resolvedFn)) {
+          const mExt = mimeToExt(resolvedMime);
+          if (mExt) resolvedFn = this._sanitizeFileName(`${resolvedFn}${mExt}`);
+        }
         resolve({
           finalUrl: targetUrl,
           totalBytes: Number.isFinite(totalBytes) ? totalBytes : 0,
           acceptRanges,
           etag: res.headers['etag'] || '',
           lastModified: res.headers['last-modified'] || '',
-          mimeType: res.headers['content-type'] || 'application/octet-stream',
+          mimeType: resolvedMime,
           serverHeader: res.headers['server'] || res.headers['via'] || 'CDN',
-          fileName: this._sanitizeFileName(fileName)
+          fileName: resolvedFn
         });
       });
 
@@ -4018,19 +4146,14 @@ class DownloadJob extends EventEmitter {
   }
 
   _inferFileName(urlStr) {
-    try {
-      const u = new URL(urlStr);
-      const base = decodeURIComponent(path.basename(u.pathname));
-      if (base && base !== '/' && base !== '.' && !isGenericFileName(base)) {
-        return this._sanitizeFileName(base);
-      }
-    } catch {}
-    return `download_${Date.now()}.bin`;
+    const fn = extractUrlFileName(urlStr);
+    if (fn && !isGenericFileName(fn)) return fn;
+    const ext = mimeToExt(this.mimeType) || '.bin';
+    return `download_${Date.now()}${ext}`;
   }
 
   _sanitizeFileName(name) {
-    if (!name) return '';
-    return name.replace(/[<>:"/\\|?*\x00-\x1F\u202A-\u202E\u2066-\u2069]/g, '_').trim();
+    return sanitizeDownloadFileName(name);
   }
 
   async _resolveUniqueFilePath(initialPath) {
