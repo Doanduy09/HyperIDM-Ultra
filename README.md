@@ -2,7 +2,7 @@
   <img src="assets/duytai-logo-256.png" width="128" height="128" alt="Duytai Downloader Logo" />
 </p>
 
-<h1 align="center">Duytai Downloader (v7.9.1)</h1>
+<h1 align="center">Duytai Downloader (v7.9.2)</h1>
 
 <p align="center">
   <b>Động cơ tăng tốc tải xuống đa nền tảng — Kiến trúc Hybrid Native có Chữ Ký Số (Code Signing) cho Windows, macOS & Android</b>
@@ -12,7 +12,7 @@
 
 ## ⚙️ Cấu Hình Hệ Thống & Thông Số Kỹ Thuật Theo Từng Nền Tảng
 
-Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.1**:
+Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.2**:
 
 | Thông Số Cấu Hình | **Windows (Desktop 64-Bit)** | **macOS (Universal App)** | **Android (Mobile Native)** |
 | :--- | :--- | :--- | :--- |
@@ -21,29 +21,42 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 | **Ngôn Ngữ & UI Host** | C# WinForms Native UI (`HyperIDM.cs`) + Web Dashboard | Swift Cocoa AppKit + `WKWebView` (`DuytaiMac.swift`) | Kotlin Native UI + Foreground Service (`dataSync`) |
 | **Kiến Trúc CPU** | x64 (64-bit Native) | Universal Binary (`arm64` Apple Silicon M1–M4 + `x86_64` Intel) | `arm64-v8a` / `armeabi-v7a` / `x86_64` |
 | **Hệ Điều Hành Tối Thiểu** | Windows 10 / 11 (64-bit) | macOS 11.0 Big Sur trở lên | Android 8.0 (`API 26`) – Android 15 (`API 35`) |
-| **Động Cơ Tải Đa Luồng** | Node.js Core (`engine.js`) — **64 / 128 luồng** song song | Node.js Core (`engine.js`) — **64 / 128 luồng** song song | Kotlin Coroutines + `FileChannel` — **32 / 64 / 128 luồng** |
+| **Động Cơ Tải Đa Luồng** | Node.js Core + Go Turbo — **mặc định 128** (tuỳ chọn 64/32) | Node.js Core + Go Turbo — **mặc định 128** (tuỳ chọn 64/32) | Kotlin Coroutines + `FileChannel` — **mặc định 128** (tuỳ chọn 64/32) |
 | **Cơ Chế Ghi Đĩa** | Sparse In-Place + Zero-Copy `writev` (`committed` offset) | Preallocated In-Place + Zero-Copy `writev` (`committed` offset) | `RandomAccessFile.setLength()` + Seekable `FileChannel` |
-| **Bộ Đệm Coalescing** | Tự động điều chỉnh **256 KB → 2 MB** theo BDP | Tự động điều chỉnh **256 KB → 2 MB** theo BDP | Direct `ByteBuffer` `128 KB` + giới hạn `Semaphore(3)` |
+| **Bộ Đệm Coalescing** | Tự động **512 KB → 1 MB → 2 MB** theo tốc độ / độ trễ ghi | Tự động **512 KB → 1 MB → 2 MB** theo tốc độ / độ trễ ghi | Read buffer `128 KB` + tối đa **3 job tải song song** (`Semaphore(3)`) |
 | **Lưu Trữ & Phân Loại** | `%USERPROFILE%\Downloads\Duytai\<Category>` | `~/Downloads/Duytai/<Category>` | `MediaStore.Downloads` (`Download/Duytai/<Category>`) |
 | **Cổng Điều Khiển Local** | `127.0.0.1:17890` (`X-Duytai-Token` + Host/Origin Guard) | `127.0.0.1:17890` (`X-Duytai-Token` + Host/Origin Guard) | Nội bộ qua Android Service Binder |
 | **Giới Hạn RAM Engine** | `--max-old-space-size=384` MB + Win32 JobObject | `--max-old-space-size=384` MB + Signal Trap | Heap Android ART tự quản + Partial WakeLock |
 
 ---
 
-## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.1)
+## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.2)
 
 1. **Wave-0 Parallel Segment & Dynamic Work-Stealing**:
    - Chia tệp thành tối đa **64 hoặc 128 phân đoạn** ngay sau bước `HEAD` / `Range: bytes=0-0`.
+   - Mặc định **128 luồng Extreme**; SmartCap tự hạ còn 1 / 16 / 32 khi file nhỏ (`<256KB` / `<2MB` / `<16MB`) — cùng ngưỡng trên JS và Go.
    - Khi một luồng hoàn thành sớm, hệ thống tự động chia đôi phần còn lại của phân đoạn lớn nhất (`_tryStealFromLargestSegment`) để không bị nghẽn đơn luồng ở cuối tệp.
 2. **Google "The Tail at Scale" Hedged Racing**:
-   - Tự động phát hiện phân đoạn bị treo (`> 900 ms` không nhận dữ liệu) hoặc chạy chậm ở vùng 6% cuối tệp, phóng luồng đua dự phòng sang IP biên khác; bên nào nhận dữ liệu hợp lệ trước sẽ chiếm quyền ghi nguyên tử.
+   - Tự động phát hiện phân đoạn bị treo (`> 900 ms` không nhận dữ liệu) hoặc chạy chậm ở đuôi tệp, phóng luồng đua dự phòng sang IP biên khác; bên nào nhận dữ liệu hợp lệ trước sẽ chiếm quyền ghi nguyên tử.
 3. **AIMD Congestion Control (HTTP `429` / `503` Recovery)**:
-   - Tự động giảm một nửa số kết nối khi máy chủ phản hồi giới hạn tốc độ (`Retry-After` / TCP Reset) và phục hồi tăng dần (`+2` luồng sau mỗi 4 phân đoạn hoàn tất).
+   - Tự động giảm một nửa số kết nối khi máy chủ phản hồi giới hạn tốc độ (`Retry-After` / TCP Reset) và phục hồi tăng dần (`+2` luồng sau mỗi 4 phân đoạn hoàn tất / mỗi 5s sạch).
 4. **Multi-IP DNS Pool & EWMA Edge PoP Scoring**:
    - Phân giải toàn bộ danh sách IP của CDN, chấm điểm độ trễ theo hàm mũ EWMA và tự động cách ly IP lỗi trong `15s`.
 5. **Khôi Phục & Xác Thực Toàn Vẹn**:
    - Nhật ký trạng thái `.hyper.json` cho phép Tạm dừng / Tiếp tục giữ nguyên từng byte đã ghi.
    - Tự động tính mã băm **SHA-256**, hỗ trợ giải mã trực tiếp liên kết `ipsw.me` qua Apple IPSW API v4.
+
+### Feature matrix nhanh
+
+| Tính năng | Windows / macOS | Android |
+| :--- | :---: | :---: |
+| Multi-segment 32/64/128 | ✅ | ✅ |
+| Native Go Turbo data-plane | ✅ | — (Kotlin engine) |
+| Work-stealing + hedged tail | ✅ | ✅ |
+| AIMD 429/503 | ✅ | ✅ |
+| IPSW API resolve | ✅ | ✅ |
+| HLS / YouTube / yt-dlp / FFmpeg | ✅ | ❌ (chưa port) |
+| Browser extension intercept | ✅ | Web Sniffer nội bộ |
 
 ---
 
@@ -68,8 +81,10 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 ### 1. Windows 10 / 11 (64-Bit)
 - Tải **`Duytai-Setup.exe`** từ mục [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases) và chạy trực tiếp.
 - Trình cài đặt tự động triển khai vào `%LOCALAPPDATA%\Programs\Duytai`, đăng ký Native Messaging cho trình duyệt, giao thức `duytai://`, lệnh CLI `duytai-cli` và biểu tượng Desktop/System Tray.
-- **Lệnh CLI nhanh**:
+- **Lệnh CLI nhanh** (mặc định 128 luồng):
   ```powershell
+  duytai-cli "https://example.com/file.zip"
+  duytai-cli "https://example.com/file.zip" 128
   duytai-cli "https://example.com/file.zip" 64
   ```
 - *(Yêu cầu Node.js >=22.5.0; trình cài đặt tự động cài đặt Node.js LTS nếu máy chưa có).*
@@ -85,3 +100,11 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 ### 3. Android (8.0 – 15)
 - Tải **`Duytai-Android.apk`** từ [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases) và cài đặt trực tiếp.
 - Hỗ trợ dán link, nhận link qua menu **Chia sẻ (Share Sheet)** hoặc liên kết `duytai://`, trình duyệt bắt link nội bộ (**Web Sniffer**), chọn nhiều tệp để xóa hàng loạt và thông báo tiến trình chạy nền ổn định.
+
+### Dev: build Native Go Turbo (bắt buộc cho `npm test` đầy đủ)
+
+```bash
+mkdir -p bin
+(cd native/duytai-turbo && go test ./... && CGO_ENABLED=0 go build -o ../../bin/duytai-turbo .)
+npm test
+```

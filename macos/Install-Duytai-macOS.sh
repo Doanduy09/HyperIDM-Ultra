@@ -3,7 +3,7 @@
 set -euo pipefail
 
 echo "=================================================="
-echo "  Duytai Downloader v7.9.1 - macOS Setup"
+echo "  Duytai Downloader v7.9.2 - macOS Setup"
 echo "=================================================="
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

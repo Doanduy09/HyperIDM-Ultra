@@ -138,7 +138,7 @@ async function sendToDuytai(url, { referrer, fileName, source = 'Browser Extensi
   const endpoint = direct ? API_JOBS : API_INTERCEPT;
   let headersOrigin = '';
   try { headersOrigin = new URL(url).origin; } catch (_) {}
-  const body = { url, maxConnections: 64, headers, headersOrigin, source };
+  const body = { url, maxConnections: 128, headers, headersOrigin, source };
   if (fileName && !isGenericName(fileName)) body.fileName = fileName;
   if (videoQuality) body.videoQuality = videoQuality;
 

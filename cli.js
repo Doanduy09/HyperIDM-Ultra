@@ -9,7 +9,7 @@ async function main() {
   const url = process.argv[2];
   if (!url || url === '--help' || url === '-h') {
     console.log(`Duytai v${version} CLI — 64/128-Thread Download Accelerator`);
-    console.log('Usage: duytai-cli <http(s)://url> [maxConnections=64] [saveDir]');
+    console.log('Usage: duytai-cli <http(s)://url> [maxConnections=128] [saveDir]');
     process.exit(url ? 0 : 1);
   }
   if (url === '--version' || url === '-v') {
@@ -20,7 +20,7 @@ async function main() {
     console.error(`❌ Invalid URL (must start with http:// or https://): ${url}`);
     process.exit(1);
   }
-  const maxConnections = Math.max(1, Math.min(128, parseInt(process.argv[3] || '64', 10) || 64));
+  const maxConnections = Math.max(1, Math.min(128, parseInt(process.argv[3] || '128', 10) || 128));
   const saveDir = process.argv[4] || path.join(os.homedir(), 'Downloads', 'Duytai');
 
   console.log(`\n⚡ [Duytai v${version} 64-Bit] Starting download with ${maxConnections} parallel connections...`);

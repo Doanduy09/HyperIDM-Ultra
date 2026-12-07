@@ -28,9 +28,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
 [assembly: AssemblyTrademark("Duytai")]
-[assembly: AssemblyVersion("7.9.1.0")]
-[assembly: AssemblyFileVersion("7.9.1.0")]
-[assembly: AssemblyInformationalVersion("7.9.1")]
+[assembly: AssemblyVersion("7.9.2.0")]
+[assembly: AssemblyFileVersion("7.9.2.0")]
+[assembly: AssemblyInformationalVersion("7.9.2")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDM
@@ -713,7 +713,7 @@ namespace HyperIDM
         private bool clipboardEnabled = true;
         private bool browserInterceptEnabled = true;
         private bool autoShowProgress = true;
-        private int defaultThreads = 64;
+        private int defaultThreads = 128;
         private string lastClipboardText = "";
         private int pollingQueueFlag = 0;
         private int watchdogBusyFlag = 0;
@@ -986,7 +986,7 @@ namespace HyperIDM
                 Dictionary<string, object> d = js.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
                 if (d == null) return;
                 int thr = (int)GetDictLong(d, "defaultThreads", defaultThreads);
-                defaultThreads = (thr == 128) ? 128 : 64;
+                defaultThreads = (thr == 64) ? 64 : 128;
                 autoShowProgress = GetDictBool(d, "autoShowProgress", autoShowProgress);
                 catchAllFileFormats = GetDictBool(d, "catchAllFileFormats", catchAllFileFormats);
                 string cft = GetDictString(d, "customFileTypes");
@@ -5492,9 +5492,9 @@ namespace HyperIDM
             cmbThreads.Location = new Point(inputX, y);
             cmbThreads.Size = new Size(185, 25);
             cmbThreads.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbThreads.Items.Add("128 Luồng (Extreme — mặc định)");
             cmbThreads.Items.Add("64 Luồng (Hyper-Turbo)");
-            cmbThreads.Items.Add("128 Luồng (Max Speed)");
-            cmbThreads.SelectedIndex = agent.DefaultThreads == 128 ? 1 : 0;
+            cmbThreads.SelectedIndex = agent.DefaultThreads == 64 ? 1 : 0;
 
             lblQuality = MakeLabel("Chất lượng:", 345, y + 4);
             cmbQuality = new ComboBox();
@@ -6034,9 +6034,9 @@ namespace HyperIDM
 
             Label l1 = new Label { Text = "Số luồng tải mặc định:", Location = new Point(20, 20), AutoSize = true };
             cmbThreads = new ComboBox { Location = new Point(195, 16), Size = new Size(320, 24), DropDownStyle = ComboBoxStyle.DropDownList };
+            cmbThreads.Items.Add("128 Luồng (Extreme — mặc định)");
             cmbThreads.Items.Add("64 Luồng (Hyper-Turbo)");
-            cmbThreads.Items.Add("128 Luồng (Max Speed)");
-            cmbThreads.SelectedIndex = agent.DefaultThreads == 128 ? 1 : 0;
+            cmbThreads.SelectedIndex = agent.DefaultThreads == 64 ? 1 : 0;
 
             chkClipboard = new CheckBox
             {
@@ -6106,7 +6106,7 @@ namespace HyperIDM
             btnOk.FlatAppearance.BorderSize = 0;
             btnOk.Click += delegate
             {
-                agent.DefaultThreads = cmbThreads.SelectedIndex == 1 ? 128 : 64;
+                agent.DefaultThreads = cmbThreads.SelectedIndex == 1 ? 64 : 128;
                 agent.SetClipboardEnabled(chkClipboard.Checked);
                 agent.SetBrowserInterceptEnabled(chkBrowser.Checked);
                 agent.AutoShowProgress = chkAutoProgress.Checked;
@@ -6191,9 +6191,9 @@ namespace HyperIDM
 
             Label lThreads = new Label { Text = "Số luồng mỗi tệp:", Location = new Point(14, 226), AutoSize = true };
             cmbThreads = new ComboBox { Location = new Point(135, 222), Size = new Size(195, 24), DropDownStyle = ComboBoxStyle.DropDownList };
+            cmbThreads.Items.Add("128 Luồng (Extreme — mặc định)");
             cmbThreads.Items.Add("64 Luồng (Hyper-Turbo)");
-            cmbThreads.Items.Add("128 Luồng (Max Speed)");
-            cmbThreads.SelectedIndex = agent.DefaultThreads == 128 ? 1 : 0;
+            cmbThreads.SelectedIndex = agent.DefaultThreads == 64 ? 1 : 0;
 
             Button btnTestIpsw = new Button { Text = "+ Chèn Test IPSW.me", Location = new Point(14, 260), Size = new Size(168, 28), UseVisualStyleBackColor = true };
             btnTestIpsw.Click += delegate { AppendLine("https://ipsw.me/download/Mac15,12/23F79/"); };

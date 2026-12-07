@@ -28,7 +28,7 @@ import (
 
 const (
 	turboProtoVersion = 1
-	turboAppVersion   = "7.9.1"
+	turboAppVersion   = "7.9.2"
 	defaultUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	sparseThreshold   = 32 * 1024 * 1024
 	writeCoalesceSize = 1024 * 1024
@@ -375,7 +375,7 @@ type TurboEngine struct {
 
 func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 	if cfg.MaxConnections < 1 {
-		cfg.MaxConnections = 64
+		cfg.MaxConnections = 128
 	}
 	if cfg.MaxConnections > 128 {
 		cfg.MaxConnections = 128
@@ -1220,10 +1220,11 @@ func (e *TurboEngine) initFreshSegments(initEnd int64) {
 	}
 
 	// Smart concurrency scaling: saturate medium & large files with full maxConnections while avoiding waste on tiny files.
+	// Thresholds must stay parity-locked with engine.js (_initializeSegments smartCap).
 	smartCap := e.cfg.MaxConnections
 	if e.totalBytes < 256*1024 {
 		smartCap = 1
-	} else if e.totalBytes < 4*1024*1024 {
+	} else if e.totalBytes < 2*1024*1024 {
 		smartCap = minInt(smartCap, 16)
 	} else if e.totalBytes < 16*1024*1024 {
 		smartCap = minInt(smartCap, 32)

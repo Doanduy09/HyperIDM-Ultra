@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Duytai Downloader v7.9.1 — Cross-Platform 64/128-Thread Engine</title>
+  <title>Duytai Downloader v7.9.2 — Cross-Platform 64/128-Thread Engine</title>
   <link rel="icon" type="image/png" href="/logo.png" />
   <style>
     :root[data-theme="light"] {
@@ -1182,7 +1182,7 @@
     <div class="menu-left">
       <div class="app-icon-badge" style="display:flex;align-items:center;gap:6px;">
         <img src="/logo.png" alt="D" style="width:18px;height:18px;border-radius:4px;" />
-        <span id="brandVersionLabel">Duytai v7.9.1</span>
+        <span id="brandVersionLabel">Duytai v7.9.2</span>
       </div>
 
       <div class="menu-wrap">
@@ -1384,8 +1384,8 @@
     <select id="quickConnSelect" class="quick-select">
       <option value="16">16 Luồng</option>
       <option value="32">32 Luồng (IDM Max)</option>
-      <option value="64" selected>64 Luồng (Hyper-Turbo)</option>
-      <option value="128">128 Luồng (Extreme)</option>
+      <option value="64">64 Luồng (Hyper-Turbo)</option>
+      <option value="128" selected>128 Luồng (Extreme)</option>
     </select>
     <button class="btn-quick-dl" onclick="startQuickBarDownload()">⚡ Bắt Đầu Tải</button>
     <input id="searchGridInput" class="search-input" type="text" placeholder="🔍 Tìm tên tệp..." oninput="renderGrid()" />
@@ -1464,7 +1464,7 @@
   <div class="modal-backdrop" id="progressModalBackdrop">
     <div class="idm-dialog">
       <div class="dialog-titlebar">
-        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.9.1</span>
+        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.9.2</span>
         <button class="dialog-close" onclick="closeProgressDialog()">✕</button>
       </div>
 
@@ -1591,8 +1591,8 @@
             <select id="modalConnSelect">
               <option value="16">16 Luồng</option>
               <option value="32">32 Luồng (Chuẩn IDM)</option>
-              <option value="64" selected>64 Luồng (Hyper-Turbo)</option>
-              <option value="128">128 Luồng (Extreme)</option>
+              <option value="64">64 Luồng (Hyper-Turbo)</option>
+              <option value="128" selected>128 Luồng (Extreme)</option>
             </select>
           </div>
           <div class="form-row">
@@ -1636,8 +1636,9 @@
         <div class="form-row">
           <label>Số luồng mỗi tệp:</label>
           <select id="batchConnSelect">
+            <option value="128" selected>128 Luồng</option>
+            <option value="64">64 Luồng</option>
             <option value="32">32 Luồng</option>
-            <option value="64" selected>64 Luồng</option>
           </select>
         </div>
       </div>
@@ -1655,7 +1656,7 @@
   <div class="modal-backdrop" id="optionsModalBackdrop">
     <div class="idm-dialog" style="width: 560px;">
       <div class="dialog-titlebar">
-        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.9.1</span>
+        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.9.2</span>
         <button class="dialog-close" onclick="closeModal('optionsModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -1663,8 +1664,8 @@
           <label>Số luồng mặc định (Wave-0 Instant Parallel Burst):</label>
           <select id="optDefaultConns">
             <option value="32">32 Luồng (Max IDM 6.43)</option>
-            <option value="64" selected>64 Luồng (Hyper-Turbo Khuyên dùng)</option>
-            <option value="128">128 Luồng (Extreme Multi-Gigabit)</option>
+            <option value="64">64 Luồng (Hyper-Turbo)</option>
+            <option value="128" selected>128 Luồng (Extreme Multi-Gigabit — mặc định)</option>
           </select>
         </div>
         <div class="form-row">
@@ -1694,7 +1695,7 @@
   <div class="modal-backdrop" id="compareModalBackdrop">
     <div class="idm-dialog" style="width: 760px;">
       <div class="dialog-titlebar">
-        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.9.1</span>
+        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.9.2</span>
         <button class="dialog-close" onclick="closeModal('compareModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -2419,7 +2420,7 @@
       };
 
       const pct = Number(job.progress || 0).toFixed(2);
-      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.9.1`;
+      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.9.2`;
       document.getElementById('dlgUrl').textContent = job.finalUrl || job.url;
       document.getElementById('dlgFileName').textContent = `${job.fileName} (${job.saveDir || defaultSaveDir})`;
       document.getElementById('dlgStatus').textContent = statusMap[job.status] || job.status;
@@ -2651,19 +2652,19 @@
         openAddUrlModal();
         return;
       }
-      const maxConnections = parseInt(document.getElementById('quickConnSelect').value, 10) || 64;
+      const maxConnections = parseInt(document.getElementById('quickConnSelect').value, 10) || 128;
       const qualityEl = document.getElementById('quickQualitySelect');
       const videoQuality = qualityEl ? qualityEl.value : 'best';
       input.value = '';
       await createJob({ url, maxConnections, videoQuality });
     }
 
-    async function quickDownload(url, fileName, maxConnections = 64) {
+    async function quickDownload(url, fileName, maxConnections = 128) {
       document.getElementById('testMenuWrap').classList.remove('open');
       await createJob({ url, fileName, maxConnections });
     }
 
-    async function runStressBenchmark(sizeMB = 512, maxConnections = 64) {
+    async function runStressBenchmark(sizeMB = 512, maxConnections = 128) {
       document.getElementById('testMenuWrap').classList.remove('open');
       const url = `${window.location.origin}/benchmark-payload/${sizeMB}MB.bin`;
       await createJob({
@@ -2950,7 +2951,7 @@
         return;
       }
       const fileName = document.getElementById('modalFileNameInput').value.trim();
-      const maxConnections = parseInt(document.getElementById('modalConnSelect').value, 10) || 64;
+      const maxConnections = parseInt(document.getElementById('modalConnSelect').value, 10) || 128;
       const qualityEl = document.getElementById('modalVideoQualitySelect');
       const videoQuality = qualityEl ? qualityEl.value : 'best';
       const rawSaveDir = document.getElementById('modalSaveDirInput').value.trim();
@@ -2992,7 +2993,7 @@
     async function submitBatchModal() {
       const text = document.getElementById('batchUrlsInput').value.trim();
       if (!text) return;
-      const maxConnections = parseInt(document.getElementById('batchConnSelect').value, 10) || 64;
+      const maxConnections = parseInt(document.getElementById('batchConnSelect').value, 10) || 128;
       await apiFetch('/api/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3091,7 +3092,7 @@
         const res = await apiFetch('/api/batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: urls.join('\n'), maxConnections: 64 })
+          body: JSON.stringify({ text: urls.join('\n'), maxConnections: 128 })
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.error) {

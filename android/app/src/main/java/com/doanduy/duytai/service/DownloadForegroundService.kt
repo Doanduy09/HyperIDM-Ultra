@@ -48,10 +48,10 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        promoteToForeground("Duytai Engine v7.9.1 sẵn sàng (64/128 luồng)")
+        promoteToForeground("Duytai Engine v7.9.2 sẵn sàng (64/128 luồng)")
 
         val url = intent?.getStringExtra(EXTRA_URL)
-        val threads = intent?.getIntExtra(EXTRA_THREADS, 64) ?: 64
+        val threads = intent?.getIntExtra(EXTRA_THREADS, 128) ?: 128
         if (!url.isNullOrBlank()) {
             engine.enqueue(url, maxConnections = threads, startImmediately = true)
         }

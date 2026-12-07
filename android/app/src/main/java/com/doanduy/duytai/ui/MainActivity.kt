@@ -185,8 +185,9 @@ class MainActivity : Activity() {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                listOf("64 Luồng", "128 Luồng", "32 Luồng")
+                listOf("128 Luồng", "64 Luồng", "32 Luồng")
             )
+            setSelection(0)
             setBackgroundColor(Color.parseColor("#1E293B"))
         }
 
@@ -416,9 +417,9 @@ class MainActivity : Activity() {
     }
 
     private fun selectedThreads(): Int = when (threadSpinner.selectedItemPosition) {
-        1 -> 128
+        1 -> 64
         2 -> 32
-        else -> 64
+        else -> 128
     }
 
     private fun getClipboardUrl(): String? {

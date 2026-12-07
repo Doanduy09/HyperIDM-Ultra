@@ -600,7 +600,7 @@ class DownloadJob extends EventEmitter {
     this._runEpoch = 0;
     this._hlsAbortController = null;
     this.lastTryTime = options.lastTryTime || '';
-    this.maxConnections = Math.min(Math.max(parseInt(options.maxConnections || 64, 10), 1), 128);
+    this.maxConnections = Math.min(Math.max(parseInt(options.maxConnections || 128, 10), 1), 128);
     this.effectiveMaxConnections = this.maxConnections;
     this._targetMaxConnections = this.maxConnections;
     this._rateLimitUntil = 0;
@@ -3786,7 +3786,7 @@ class DownloadJob extends EventEmitter {
         const inTailZone = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) >= 0.85 && remTotal <= 32 * 1024 * 1024;
         const inFinalTail = this.totalBytes > 0 && (this.downloadedBytes / this.totalBytes) >= 0.90 && remTotal <= 16 * 1024 * 1024;
         const maxHedgesAllowed = inTailZone ? 8 : 4;
-        const hedgeTrigger = (idleMs > 3000 && rem > 64 * 1024) ||
+        const hedgeTrigger = (idleMs > 900 && rem > 64 * 1024) ||
           (inTailZone && rem > 64 * 1024 && avgSegSpeed > 0 && seg.speedBps < Math.max(64 * 1024, avgSegSpeed * 0.35));
 
         if (this.acceptRanges && !seg._hedging && hedgeTrigger &&

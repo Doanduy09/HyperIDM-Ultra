@@ -1,7 +1,7 @@
 {
   "name": "duytai-downloader",
-  "version": "7.9.1",
-  "description": "Duytai 64-Bit — Multi-segment 64/128-thread download accelerator for Windows, macOS, and Android",
+  "version": "7.9.2",
+  "description": "Duytai 64-Bit — Multi-segment download accelerator with default 128-thread Extreme mode for Windows, macOS, and Android",
   "main": "server.js",
   "bin": {
     "duytai": "./cli.js"
@@ -11,6 +11,7 @@
   },
   "scripts": {
     "start": "node server.js",
+    "build:turbo": "mkdir -p bin && cd native/duytai-turbo && CGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o ../../bin/duytai-turbo .",
     "test": "node --test tests/core.test.js tests/native-parity.test.js",
     "version:sync": "node scripts/sync-version.js",
     "check": "node --check server.js && node --check engine.js && node --check idm-features.js && node --check hash-worker.js && node --check clipboard-batch.js && node --check duytai-native-host.js && node --check cli.js && node --check extension/background.js && node --check extension/content.js && node --check extension/popup.js && node scripts/sync-version.js --check"

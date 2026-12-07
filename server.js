@@ -131,7 +131,7 @@ function createAndRegisterJob(opts, startImmediately = true) {
     url: targetUrl,
     saveDir,
     fileName,
-    maxConnections: opts.maxConnections || 64,
+    maxConnections: opts.maxConnections || 128,
     headers: safeHeaders,
     headersOrigin: safeUrlOrigin(targetUrl),
     videoQuality: opts.videoQuality || 'best',
@@ -356,7 +356,7 @@ async function loadHistory() {
             url: item.url,
             saveDir: item.saveDir || DEFAULT_SAVE_DIR,
             fileName: sanitizeOptionalFileName(item.fileName),
-            maxConnections: item.maxConnections || 64,
+            maxConnections: item.maxConnections || 128,
             headers: item.headers || {},
             videoQuality: item.videoQuality || 'best'
           });
@@ -464,7 +464,7 @@ async function syncIdmRegistryItems() {
             url: item.url,
             saveDir,
             fileName: fn,
-            maxConnections: 64,
+            maxConnections: 128,
             headers
           });
           job.filePath = path.join(saveDir, fn);
@@ -481,7 +481,7 @@ async function syncIdmRegistryItems() {
             verify: false
           });
           job.idmCategory = cat;
-          job.idmChecksum = { status: item.idmStatus === 3 ? 'verified' : 'none', algo: 'SHA-256', actual: item.idmStatus === 3 ? 'Hoàn thành (64 Luồng)' : 'Sẵn sàng tải tiếp 64 luồng' };
+          job.idmChecksum = { status: item.idmStatus === 3 ? 'verified' : 'none', algo: 'SHA-256', actual: item.idmStatus === 3 ? 'Hoàn thành (128 Luồng)' : 'Sẵn sàng tải tiếp 128 luồng' };
           jobs.set(job.id, job);
         }
       } catch {}

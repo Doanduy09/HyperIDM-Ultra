@@ -124,7 +124,7 @@ class DuytaiEngine(
 
     fun enqueue(
         url: String,
-        maxConnections: Int = 64,
+        maxConnections: Int = 128,
         fileName: String? = null,
         headers: Map<String, String> = emptyMap(),
         startImmediately: Boolean = true
@@ -613,7 +613,7 @@ class DuytaiEngine(
                     val rem = seg.end - seg.current + 1
                     val idleMs = now - seg.lastDataAt
                     val hedgeNeeded = !seg.hedging && activeHedges < 4 && (
-                        (idleMs > 1800 && rem > 128 * 1024) ||
+                        (idleMs > 900 && rem > 128 * 1024) ||
                             (tailZone && rem > 128 * 1024 && avgSpd > 0 && seg.speedBps < maxOf(64L * 1024L, avgSpd / 4L))
                         )
                     if (hedgeNeeded && activeJobs.size < job.effectiveMaxConnections + 2) {
@@ -1080,7 +1080,7 @@ class DuytaiEngine(
                 val rawUrl = payload.optString("url").ifBlank { payload.optString("finalUrl") }
                 val finalUrl = payload.optString("finalUrl").ifBlank { rawUrl }
                 val fn = payload.optString("fileName")
-                val maxC = payload.optInt("maxConnections", 64)
+                val maxC = payload.optInt("maxConnections", 128)
                 val job = ManagedJob(id, rawUrl, maxC, fn).apply {
                     resolvedUrl = finalUrl
                     totalBytes = payload.optLong("totalBytes", 0L)
