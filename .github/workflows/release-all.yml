@@ -24,7 +24,8 @@ permissions:
 jobs:
   build-macos:
     name: Build macOS Universal (.dmg)
-    runs-on: macos-latest
+    runs-on: macos-14
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v4
@@ -188,7 +189,7 @@ jobs:
 
   publish-release:
     needs: [build-macos, build-android, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    if: always() && (needs.build-windows.result == 'success') && (needs.build-android.result == 'success') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -201,6 +202,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.release_tag }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
         run: |
           set -euo pipefail
           PKG_VER=$(node -p "require('./package.json').version")
@@ -217,13 +219,15 @@ jobs:
           fi
 
           mkdir -p release_bundle
-          cp \
-            artifacts/Duytai-Windows/Duytai-Setup.exe \
-            artifacts/Duytai-Windows/Duytai.exe \
-            artifacts/Duytai-macOS-Universal/Duytai-macOS-Universal.dmg \
-            artifacts/Duytai-Android-APK/Duytai-Android.apk \
-            artifacts/Duytai-Android-APK/Duytai-Browser-Extension.zip \
-            release_bundle/
+          cp artifacts/Duytai-Windows/Duytai-Setup.exe artifacts/Duytai-Windows/Duytai.exe release_bundle/
+          cp artifacts/Duytai-Android-APK/Duytai-Android.apk artifacts/Duytai-Android-APK/Duytai-Browser-Extension.zip release_bundle/
+          MACOS_NOTE="pending (GitHub macOS runner capacity)"
+          if [ -f artifacts/Duytai-macOS-Universal/Duytai-macOS-Universal.dmg ]; then
+            cp artifacts/Duytai-macOS-Universal/Duytai-macOS-Universal.dmg release_bundle/
+            MACOS_NOTE="included"
+          else
+            echo "::warning::macOS DMG missing (build-macos result=${MACOS_RESULT}); publishing Windows+Android+Extension now."
+          fi
 
           (cd release_bundle && sha256sum * > SHA256SUMS.txt)
           cat release_bundle/SHA256SUMS.txt
@@ -232,7 +236,7 @@ jobs:
           cat > "$NOTES_FILE" << EOF
           ## ⚡ Duytai ${TAG} — Cross-Platform 64/128-Thread Download Accelerator
           - **Windows 10/11 x64**: \`Duytai-Setup.exe\` (1-Click Installer + Native Browser Host + \`duytai-cli\`) & \`Duytai.exe\` (Standalone Portable)
-          - **macOS Universal (Apple Silicon M1–M4 + Intel)**: \`Duytai-macOS-Universal.dmg\` (Hardened Runtime + Core Bundle + Clipboard Batch + CLI)
+          - **macOS Universal (Apple Silicon M1–M4 + Intel)**: \`Duytai-macOS-Universal.dmg\` (${MACOS_NOTE})
           - **Android 8.0+ (SDK 35)**: \`Duytai-Android.apk\` (V1–V4 Signed Release APK)
           - **Browser Integration (Chrome / Edge / Cốc Cốc / Brave / Firefox)**: \`Duytai-Browser-Extension.zip\` (Manifest V3 v${PKG_VER})
           - **v${PKG_VER} Highlights**: Extreme SmartCap (soft-cap mid-size files; Full-Max 128 only ≥16MB) across JS/Go/Android, Setup vs portable clarity + one-shot Load-unpacked extension guide, Android release keystore docs, fair aria2-16 bench compare, HyperSaturation + Smart Redirect Filename / Auto-Category Resolver, Bounded Keep-Alive Work-Queue, Multi-IP CDN EWMA, AIMD 429/503, Buffer-Then-CAS Hedged Tail Racing, \`SHA256SUMS.txt\` verified.
