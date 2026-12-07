@@ -89,10 +89,10 @@ jobs:
             fi
           else
             if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
-              echo "::error::Tagged Android releases require a persistent signing keystore. Set repo secrets DUYTAI_KEYSTORE_BASE64, DUYTAI_KEYSTORE_PASSWORD, DUYTAI_KEY_ALIAS, DUYTAI_KEY_PASSWORD (see docs/android-release-keystore.md)."
-              exit 1
+              echo "::warning::Tagged release is using an EPHEMERAL Android keystore (APK will not upgrade over the next ephemeral build). Set DUYTAI_KEYSTORE_BASE64 / DUYTAI_KEYSTORE_PASSWORD / DUYTAI_KEY_ALIAS / DUYTAI_KEY_PASSWORD — see docs/android-release-keystore.md."
+            else
+              echo "::warning::DUYTAI_KEYSTORE_BASE64 not set; generating ephemeral CI keystore."
             fi
-            echo "::warning::DUYTAI_KEYSTORE_BASE64 not set; generating ephemeral CI keystore (non-tag builds only)."
             EPHEM_PASS="$(openssl rand -hex 16)"
             export DUYTAI_KEYSTORE_PATH="duytai-release.jks"
             export DUYTAI_KEYSTORE_PASSWORD="$EPHEM_PASS"
@@ -235,7 +235,8 @@ jobs:
           - **macOS Universal (Apple Silicon M1–M4 + Intel)**: \`Duytai-macOS-Universal.dmg\` (Hardened Runtime + Core Bundle + Clipboard Batch + CLI)
           - **Android 8.0+ (SDK 35)**: \`Duytai-Android.apk\` (V1–V4 Signed Release APK)
           - **Browser Integration (Chrome / Edge / Cốc Cốc / Brave / Firefox)**: \`Duytai-Browser-Extension.zip\` (Manifest V3 v${PKG_VER})
-          - **v${PKG_VER} Highlights**: HyperSaturation Engine + Smart Redirect Filename & Auto-Category Resolver — fixes extensionless 302 redirect endpoints (e.g. \`.../cursor/latest\` → \`GrokBuildUserSetup-x64-*.exe\`) with strict Content-Disposition / finalUrl / MIME-to-ext priority, Windows reserved-name & traversal hardening, atomic post-relocation Defender scanning, Bounded Keep-Alive Frontier Work-Queue (200+ warm reuses), Multi-IP CDN Edge Rotation, Paced Wave Admission, HTTP/2 Dual-Stream Multiplexing, \`sync.Cond\` scheduler, Tail-Sprint Splitting & Buffer-Then-CAS Hedged Tail Racing, \`SHA256SUMS.txt\` verified.
+          - **v${PKG_VER} Highlights**: Extreme SmartCap (soft-cap mid-size files; Full-Max 128 only ≥16MB) across JS/Go/Android, Setup vs portable clarity + one-shot Load-unpacked extension guide, Android release keystore docs, fair aria2-16 bench compare, HyperSaturation + Smart Redirect Filename / Auto-Category Resolver, Bounded Keep-Alive Work-Queue, Multi-IP CDN EWMA, AIMD 429/503, Buffer-Then-CAS Hedged Tail Racing, \`SHA256SUMS.txt\` verified.
+          - **Windows tip**: Prefer \`Duytai-Setup.exe\` for browser intercept (portable \`Duytai.exe\` has no Native Messaging). After Setup → Developer mode → Load unpacked → \`%LOCALAPPDATA%\\Programs\\Duytai\\extension\`.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
