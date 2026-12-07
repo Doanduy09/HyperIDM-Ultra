@@ -1276,8 +1276,16 @@ test('v7.7.1 regression: probe 429 Retry-After, .hyper.json.tmp resume, sub-500m
 });
 // [/VERIFIED-GOLDEN]
 
-test('v7.9.3 Extreme Full-Max: 128 admit immediately and >=128 pieces on mid/large ranged files', () => {
-  for (const mb of [8, 32, 256]) {
+test('v7.9.4 Extreme SmartCap: soft-cap mid files; Full-Max 128 only on >=16MB', () => {
+  const mid = new DownloadJob({ url: 'http://127.0.0.1/x.bin', maxConnections: 128 });
+  mid.totalBytes = 8 * 1024 * 1024;
+  mid.acceptRanges = true;
+  mid._initializeSegments();
+  mid._startPacedWaveAdmission();
+  assert.equal(mid._targetMaxConnections, 32);
+  assert.equal(mid._admittedConnections, 32);
+
+  for (const mb of [32, 256]) {
     const job = new DownloadJob({ url: 'http://127.0.0.1/x.bin', maxConnections: 128 });
     job.totalBytes = mb * 1024 * 1024;
     job.acceptRanges = true;

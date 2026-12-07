@@ -1,7 +1,7 @@
 {
   "name": "duytai-downloader",
-  "version": "7.9.3",
-  "description": "Duytai 64-Bit — Extreme Full-Max 128-thread download accelerator (instant wave admit) for Windows, macOS, and Android",
+  "version": "7.9.4",
+  "description": "Duytai 64-Bit — Extreme SmartCap + Full-Max 128 on large files (Windows, macOS, Android)",
   "main": "server.js",
   "bin": {
     "duytai": "./cli.js"

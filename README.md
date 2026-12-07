@@ -2,7 +2,7 @@
   <img src="assets/duytai-logo-256.png" width="128" height="128" alt="Duytai Downloader Logo" />
 </p>
 
-<h1 align="center">Duytai Downloader (v7.9.3)</h1>
+<h1 align="center">Duytai Downloader (v7.9.4)</h1>
 
 <p align="center">
   <b>Động cơ tăng tốc tải xuống đa nền tảng — Kiến trúc Hybrid Native có Chữ Ký Số (Code Signing) cho Windows, macOS & Android</b>
@@ -12,7 +12,7 @@
 
 ## ⚙️ Cấu Hình Hệ Thống & Thông Số Kỹ Thuật Theo Từng Nền Tảng
 
-Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.3**:
+Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.4**:
 
 | Thông Số Cấu Hình | **Windows (Desktop 64-Bit)** | **macOS (Universal App)** | **Android (Mobile Native)** |
 | :--- | :--- | :--- | :--- |
@@ -30,11 +30,11 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 
 ---
 
-## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.3)
+## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.4)
 
 1. **Wave-0 Parallel Segment & Dynamic Work-Stealing**:
    - Chia tệp thành tối đa **64 hoặc 128 phân đoạn** ngay sau bước `HEAD` / `Range: bytes=0-0`.
-   - Mặc định **128 luồng Extreme Full-Max**: admit đủ 128 socket ngay (không ramp), SmartCap chỉ hạ còn 1 khi file `<256KB`. Mode 64 vẫn soft-cap 16/32 cho file nhỏ/trung bình.
+   - Mặc định **128 luồng Extreme**: SmartCap soft-cap file nhỏ/vừa (`<256KB→1`, `<2MB→≤16`, `<16MB→≤32`); từ **≥16MB** mới Full-Max admit đủ **128** socket ngay (không ramp). Mode 64 dùng cùng bậc soft-cap.
    - Khi một luồng hoàn thành sớm, hệ thống tự động chia đôi phần còn lại của phân đoạn lớn nhất (`_tryStealFromLargestSegment`) để không bị nghẽn đơn luồng ở cuối tệp.
 2. **Google "The Tail at Scale" Hedged Racing**:
    - Tự động phát hiện phân đoạn bị treo (`> 900 ms` không nhận dữ liệu) hoặc chạy chậm ở đuôi tệp, phóng luồng đua dự phòng sang IP biên khác; bên nào nhận dữ liệu hợp lệ trước sẽ chiếm quyền ghi nguyên tử.
@@ -79,15 +79,22 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 ## 📦 Hướng Dẫn Cài Đặt
 
 ### 1. Windows 10 / 11 (64-Bit)
-- Tải **`Duytai-Setup.exe`** từ mục [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases) và chạy trực tiếp.
-- Trình cài đặt tự động triển khai vào `%LOCALAPPDATA%\Programs\Duytai`, đăng ký Native Messaging cho trình duyệt, giao thức `duytai://`, lệnh CLI `duytai-cli` và biểu tượng Desktop/System Tray.
+
+| File | Dùng khi nào |
+| :--- | :--- |
+| **`Duytai-Setup.exe`** (khuyên dùng) | Cài đầy đủ: `%LOCALAPPDATA%\Programs\Duytai`, Native Messaging, `duytai://`, PATH/`duytai-cli`, shortcut, tray, folder extension |
+| **`Duytai.exe`** (portable) | Chỉ chạy GUI nhanh — **không** đăng ký native host / PATH / extension. Muốn bắt link trình duyệt → dùng Setup |
+
+- Tải **`Duytai-Setup.exe`** từ [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases) và chạy trực tiếp.
+- Sau Setup, mở `CAI-EXTENSION.txt` trong thư mục cài (hoặc làm theo bước dưới) để nạp extension.
+- **Cài extension (1 lần):** `chrome://extensions` → bật Developer mode → **Load unpacked** → chọn `%LOCALAPPDATA%\Programs\Duytai\extension` (Setup đã copy path vào Clipboard).
 - **Lệnh CLI nhanh** (mặc định 128 luồng):
   ```powershell
   duytai-cli "https://example.com/file.zip"
   duytai-cli "https://example.com/file.zip" 128
   duytai-cli "https://example.com/file.zip" 64
   ```
-- *(Yêu cầu Node.js >=22.5.0; trình cài đặt tự động cài đặt Node.js LTS nếu máy chưa có).*
+- *(Yêu cầu Node.js >=22.5.0; trình cài đặt tự động cài Node.js LTS nếu máy chưa có).*
 
 ### 2. MacBook (macOS Apple Silicon & Intel)
 - Tải **`Duytai-macOS-Universal.dmg`** từ [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases), kéo `Duytai.app` vào `/Applications`.
@@ -100,6 +107,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 ### 3. Android (8.0 – 15)
 - Tải **`Duytai-Android.apk`** từ [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases) và cài đặt trực tiếp.
 - Hỗ trợ dán link, nhận link qua menu **Chia sẻ (Share Sheet)** hoặc liên kết `duytai://`, trình duyệt bắt link nội bộ (**Web Sniffer**), chọn nhiều tệp để xóa hàng loạt và thông báo tiến trình chạy nền ổn định.
+- Bản release gắn tag cần keystore cố định (xem `docs/android-release-keystore.md`) để cập nhật APK không bị “chữ ký khác”.
 
 ### Dev: build Native Go Turbo (bắt buộc cho `npm test` đầy đủ)
 

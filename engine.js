@@ -2772,14 +2772,16 @@ class DownloadJob extends EventEmitter {
       return;
     }
 
-    // Smart Auto-Scaling: Extreme (128) keeps FULL maxConnections except microscopic files.
-    // Hyper-Turbo (64) still soft-caps tiny/medium objects to avoid TLS handshake tax.
+    // Smart Auto-Scaling (parity JS ↔ Go ↔ Android):
+    // Soft-cap tiny/medium objects to avoid TLS/429 tax; Extreme still gets FULL 128 on large files.
+    //   <256KB → 1 | <2MB → ≤16 | <16MB → ≤32 | ≥16MB → full maxConnections (128 Extreme / 64 Hyper)
     let smartCap = this.maxConnections;
     if (this.totalBytes < 256 * 1024) {
       smartCap = 1;
-    } else if (!this._isExtremeFullMax()) {
-      if (this.totalBytes < 2 * 1024 * 1024) smartCap = Math.min(this.maxConnections, 16);
-      else if (this.totalBytes < 16 * 1024 * 1024) smartCap = Math.min(this.maxConnections, 32);
+    } else if (this.totalBytes < 2 * 1024 * 1024) {
+      smartCap = Math.min(this.maxConnections, 16);
+    } else if (this.totalBytes < 16 * 1024 * 1024) {
+      smartCap = Math.min(this.maxConnections, 32);
     }
     this._targetMaxConnections = Math.max(1, smartCap);
     this.effectiveMaxConnections = this._targetMaxConnections;

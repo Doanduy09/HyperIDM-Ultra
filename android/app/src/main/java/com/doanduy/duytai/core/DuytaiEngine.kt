@@ -543,11 +543,16 @@ class DuytaiEngine(
             job.segments.add(SegmentState(0, 0L, 0L, end))
             return
         }
-        // Extreme Full-Max (128): smaller chunks so all connection slots can fire immediately
-        val extreme = job.maxConnections >= 128
+        // SmartCap parity with desktop: <256KB→1 | <2MB→≤16 | <16MB→≤32 | ≥16MB→full max
+        val smartCap = when {
+            job.totalBytes < 2L * 1024 * 1024 -> min(job.maxConnections, 16)
+            job.totalBytes < 16L * 1024 * 1024 -> min(job.maxConnections, 32)
+            else -> job.maxConnections
+        }.coerceIn(1, 128)
+        job.effectiveMaxConnections = smartCap
+        val extreme = job.maxConnections >= 128 && smartCap >= 64
         val minChunk = if (extreme) 128 * 1024L else 512 * 1024L
-        val count = min(job.maxConnections.toLong(), max(1L, job.totalBytes / minChunk)).toInt()
-        job.effectiveMaxConnections = if (extreme) job.maxConnections.coerceIn(1, 128) else job.effectiveMaxConnections
+        val count = min(smartCap.toLong(), max(1L, job.totalBytes / minChunk)).toInt().coerceAtLeast(1)
         val chunkSize = job.totalBytes / count
         for (i in 0 until count) {
             val start = i * chunkSize

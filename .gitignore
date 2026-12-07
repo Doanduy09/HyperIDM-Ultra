@@ -27,3 +27,8 @@ scheduler.json
 scheduler-config.json
 history.json
 
+
+# Android release keystore (never commit)
+*.jks
+*.keystore
+duytai-release.jks.b64

@@ -82,8 +82,17 @@ jobs:
           if [ -n "${DUYTAI_KEYSTORE_BASE64:-}" ]; then
             echo "$DUYTAI_KEYSTORE_BASE64" | base64 -d > app/duytai-release.jks
             export DUYTAI_KEYSTORE_PATH="duytai-release.jks"
+            : "${DUYTAI_KEY_ALIAS:=duytai}"
+            if [ -z "${DUYTAI_KEYSTORE_PASSWORD:-}" ] || [ -z "${DUYTAI_KEY_PASSWORD:-}" ]; then
+              echo "::error::DUYTAI_KEYSTORE_PASSWORD and DUYTAI_KEY_PASSWORD secrets are required when DUYTAI_KEYSTORE_BASE64 is set."
+              exit 1
+            fi
           else
-            echo "::warning::DUYTAI_KEYSTORE_BASE64 not set; generating ephemeral CI keystore (configure DUYTAI_KEYSTORE_BASE64 secret for persistent APK upgrade signatures)."
+            if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+              echo "::error::Tagged Android releases require a persistent signing keystore. Set repo secrets DUYTAI_KEYSTORE_BASE64, DUYTAI_KEYSTORE_PASSWORD, DUYTAI_KEY_ALIAS, DUYTAI_KEY_PASSWORD (see docs/android-release-keystore.md)."
+              exit 1
+            fi
+            echo "::warning::DUYTAI_KEYSTORE_BASE64 not set; generating ephemeral CI keystore (non-tag builds only)."
             EPHEM_PASS="$(openssl rand -hex 16)"
             export DUYTAI_KEYSTORE_PATH="duytai-release.jks"
             export DUYTAI_KEYSTORE_PASSWORD="$EPHEM_PASS"

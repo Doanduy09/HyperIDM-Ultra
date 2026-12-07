@@ -185,7 +185,7 @@ console.log(`Hint size: ${SIZE_HINT} MB\n`);
 const ok = results.filter((r) => r.ok);
 const best = ok.slice().sort((a, b) => b.mbps - a.mbps)[0];
 const curl = results.find((r) => r.name.startsWith('curl'));
-const aria64 = results.find((r) => r.name.includes('aria2c (64'));
+const aria16 = results.find((r) => r.name.includes('aria2c (16'));
 const duy128 = results.find((r) => r.name.includes('128'));
 
 const summary = {
@@ -194,9 +194,10 @@ const summary = {
   results,
   winner: best ? best.name : null,
   vsCurl: curl && best ? Number((best.mbps / Math.max(0.01, curl.mbps)).toFixed(2)) : null,
-  duytaiVsAria64:
-    duy128 && aria64 && aria64.mbps > 0
-      ? Number((duy128.mbps / aria64.mbps).toFixed(2))
+  // aria2 hard-caps at 16 connections per server — compare against that fair peer only.
+  duytaiVsAria16:
+    duy128 && aria16 && aria16.mbps > 0
+      ? Number((duy128.mbps / aria16.mbps).toFixed(2))
       : null,
   integrity: (() => {
     const shas = new Set(ok.map((r) => r.sha256));
@@ -208,6 +209,6 @@ const outJson = path.join(OUT, 'bench-summary.json');
 await fsp.writeFile(outJson, JSON.stringify(summary, null, 2));
 console.log(`\nWinner: ${summary.winner}`);
 console.log(`Speedup vs curl: ${summary.vsCurl}x`);
-console.log(`Duytai-128 vs aria2-64: ${summary.duytaiVsAria64}x`);
+console.log(`Duytai-128 vs aria2-16: ${summary.duytaiVsAria16}x`);
 console.log(`Integrity all-match: ${summary.integrity.allMatch}`);
 console.log(`Wrote ${outJson}\n`);

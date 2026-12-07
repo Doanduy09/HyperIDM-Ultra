@@ -28,7 +28,7 @@ import (
 
 const (
 	turboProtoVersion = 1
-	turboAppVersion   = "7.9.3"
+	turboAppVersion   = "7.9.4"
 	defaultUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	sparseThreshold   = 32 * 1024 * 1024
 	writeCoalesceSize = 1024 * 1024
@@ -1234,25 +1234,23 @@ func (e *TurboEngine) initFreshSegments(initEnd int64) {
 		return
 	}
 
-	// Smart concurrency scaling — parity-locked with engine.js.
-	// Extreme Full-Max (>=128): keep FULL maxConnections except microscopic files (<256KB).
+	// Smart concurrency scaling — parity-locked with engine.js / Android.
+	// Soft-cap: <256KB→1 | <2MB→≤16 | <16MB→≤32 | ≥16MB→full maxConnections (128 Extreme).
 	smartCap := e.cfg.MaxConnections
 	extreme := e.cfg.MaxConnections >= 128
 	if e.totalBytes < 256*1024 {
 		smartCap = 1
-	} else if !extreme {
-		if e.totalBytes < 2*1024*1024 {
-			smartCap = minInt(smartCap, 16)
-		} else if e.totalBytes < 16*1024*1024 {
-			smartCap = minInt(smartCap, 32)
-		}
+	} else if e.totalBytes < 2*1024*1024 {
+		smartCap = minInt(smartCap, 16)
+	} else if e.totalBytes < 16*1024*1024 {
+		smartCap = minInt(smartCap, 32)
 	}
 	if smartCap < 1 {
 		smartCap = 1
 	}
 	e.targetConns = smartCap
 	e.effectiveConns = smartCap
-	// Extreme: admit every slot immediately so peakActiveWorkers reaches maxConnections on first wave.
+	// Extreme (or small caps): admit every allowed slot immediately (peak == smartCap).
 	if extreme || smartCap <= 16 {
 		e.admittedConns = smartCap
 	} else {

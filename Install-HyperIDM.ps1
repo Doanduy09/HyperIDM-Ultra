@@ -299,7 +299,7 @@ $psFullExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershe
 $uninstKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Duytai"
 New-Item -Path $uninstKey -Force | Out-Null
 Set-ItemProperty -Path $uninstKey -Name "DisplayName" -Value "Duytai 64-Bit — Trình Tăng Tốc Tải Xuống" -Force
-Set-ItemProperty -Path $uninstKey -Name "DisplayVersion" -Value "7.9.3" -Force
+Set-ItemProperty -Path $uninstKey -Name "DisplayVersion" -Value "7.9.4" -Force
 Set-ItemProperty -Path $uninstKey -Name "Publisher" -Value "DOANDUY Software" -Force
 Set-ItemProperty -Path $uninstKey -Name "InstallLocation" -Value $installDir -Force
 Set-ItemProperty -Path $uninstKey -Name "DisplayIcon" -Value "$installDir\Duytai.exe" -Force
@@ -307,3 +307,25 @@ Set-ItemProperty -Path $uninstKey -Name "UninstallString" -Value "`"$psFullExe`"
 
 Write-Host "[6/6] Installation Complete! Installed at: $installDir\Duytai.exe (CLI: duytai-cli)" -ForegroundColor Green
 # [/VERIFIED-GOLDEN]
+
+# Extension first-run helper (Load unpacked) — Chrome locks Secure Preferences so Setup cannot silent-inject MV3.
+$extGuide = @"
+Duytai Browser Extension — cai 1 lan (Chrome / Edge / Coc Coc / Brave)
+======================================================================
+1) Mo chrome://extensions  (hoac edge://extensions)
+2) Bat "Developer mode" (goc tren ben phai)
+3) Bam "Load unpacked" / "Tai tiện ích đã giải nén"
+4) Chon thu muc sau (da copy san vao Clipboard):
+   $extDir
+
+Native Messaging host da dang ky boi Setup — khong can sua tay.
+Firefox: about:debugging#/runtime/this-firefox → Load Temporary Add-on → chon manifest.json trong thu muc tren.
+"@
+[System.IO.File]::WriteAllText((Join-Path $installDir "CAI-EXTENSION.txt"), $extGuide, $utf8NoBom)
+try { Set-Clipboard -Value $extDir } catch {}
+Write-Host ""
+Write-Host ">>> Tien ich trinh duyet: bat Developer mode → Load unpacked → dan path (da copy Clipboard):" -ForegroundColor Yellow
+Write-Host "    $extDir" -ForegroundColor Cyan
+Write-Host "    Huong dan: $installDir\CAI-EXTENSION.txt" -ForegroundColor DarkGray
+try { Start-Process "chrome://extensions" -ErrorAction SilentlyContinue } catch {}
+try { explorer.exe $extDir } catch {}
