@@ -28,9 +28,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
 [assembly: AssemblyTrademark("Duytai")]
-[assembly: AssemblyVersion("7.9.2.0")]
-[assembly: AssemblyFileVersion("7.9.2.0")]
-[assembly: AssemblyInformationalVersion("7.9.2")]
+[assembly: AssemblyVersion("7.9.3.0")]
+[assembly: AssemblyFileVersion("7.9.3.0")]
+[assembly: AssemblyInformationalVersion("7.9.3")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDM

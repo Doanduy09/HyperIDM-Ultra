@@ -28,7 +28,7 @@ import (
 
 const (
 	turboProtoVersion = 1
-	turboAppVersion   = "7.9.2"
+	turboAppVersion   = "7.9.3"
 	defaultUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	sparseThreshold   = 32 * 1024 * 1024
 	writeCoalesceSize = 1024 * 1024
@@ -125,6 +125,7 @@ type OutEvent struct {
 	StealCount         int64            `json:"stealCount,omitempty"`
 	RecycleCount       int64            `json:"recycleCount,omitempty"`
 	ActiveWorkers      int              `json:"activeWorkers,omitempty"`
+	PeakActiveWorkers  int              `json:"peakActiveWorkers,omitempty"`
 	ReusedConns        int64            `json:"reusedConns,omitempty"`
 	HedgeWins          int64            `json:"hedgeWins,omitempty"`
 	CdnIPs             []string         `json:"cdnIps,omitempty"`
@@ -363,6 +364,7 @@ type TurboEngine struct {
 	priorElapsedMs    int64
 	currentSpeedBps   atomic.Int64
 	peakSpeedBps      atomic.Int64
+	peakActiveWorkers atomic.Int64
 	stealCount        atomic.Int64
 	recycleCount      atomic.Int64
 	reusedConns       atomic.Int64
@@ -1070,6 +1072,7 @@ func computeChunkSize(totalBytes int64, targetConns int, finalURL string) int64 
 		return maxInt64(2*1024*1024, minInt64(4*1024*1024, (totalBytes+1023)/1024))
 	}
 	conns := maxInt(1, targetConns)
+	extreme := conns >= 128
 	// Ensure >= 4 dynamic work-queue rotations per worker so fast pipes automatically out-pull slow ones without TCP teardown.
 	fair := totalBytes / int64(conns*4)
 	var minB, maxB int64
@@ -1077,11 +1080,23 @@ func computeChunkSize(totalBytes int64, targetConns int, finalURL string) int64 
 	case totalBytes < 4*1024*1024:
 		minB, maxB = 128*1024, 256*1024
 	case totalBytes < 32*1024*1024:
-		minB, maxB = 256*1024, 1024*1024
+		if extreme {
+			minB, maxB = 128*1024, 512*1024
+		} else {
+			minB, maxB = 256*1024, 1024*1024
+		}
 	case totalBytes < 256*1024*1024:
-		minB, maxB = 512*1024, 2*1024*1024
+		if extreme {
+			minB, maxB = 256*1024, 1024*1024
+		} else {
+			minB, maxB = 512*1024, 2*1024*1024
+		}
 	case totalBytes < 2*1024*1024*1024:
-		minB, maxB = 1024*1024, 4*1024*1024
+		if extreme {
+			minB, maxB = 512*1024, 2*1024*1024
+		} else {
+			minB, maxB = 1024*1024, 4*1024*1024
+		}
 	default:
 		minB, maxB = 4*1024*1024, 8*1024*1024
 	}
@@ -1219,22 +1234,30 @@ func (e *TurboEngine) initFreshSegments(initEnd int64) {
 		return
 	}
 
-	// Smart concurrency scaling: saturate medium & large files with full maxConnections while avoiding waste on tiny files.
-	// Thresholds must stay parity-locked with engine.js (_initializeSegments smartCap).
+	// Smart concurrency scaling — parity-locked with engine.js.
+	// Extreme Full-Max (>=128): keep FULL maxConnections except microscopic files (<256KB).
 	smartCap := e.cfg.MaxConnections
+	extreme := e.cfg.MaxConnections >= 128
 	if e.totalBytes < 256*1024 {
 		smartCap = 1
-	} else if e.totalBytes < 2*1024*1024 {
-		smartCap = minInt(smartCap, 16)
-	} else if e.totalBytes < 16*1024*1024 {
-		smartCap = minInt(smartCap, 32)
+	} else if !extreme {
+		if e.totalBytes < 2*1024*1024 {
+			smartCap = minInt(smartCap, 16)
+		} else if e.totalBytes < 16*1024*1024 {
+			smartCap = minInt(smartCap, 32)
+		}
 	}
 	if smartCap < 1 {
 		smartCap = 1
 	}
 	e.targetConns = smartCap
 	e.effectiveConns = smartCap
-	e.admittedConns = minInt(16, smartCap)
+	// Extreme: admit every slot immediately so peakActiveWorkers reaches maxConnections on first wave.
+	if extreme || smartCap <= 16 {
+		e.admittedConns = smartCap
+	} else {
+		e.admittedConns = minInt(16, smartCap)
+	}
 	e.chunkSize = computeChunkSize(e.totalBytes, smartCap, e.finalURL)
 
 	// Chunk #0 belongs to ALREADY-OPEN Conn #1 ([0 .. initSegEnd]), finishing cleanly to io.EOF for 100% HTTP/1.1 reuse!
@@ -2329,6 +2352,9 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 					}
 				}
 				activeNow := e.activeWorkers + e.activeHedges
+				if int64(activeNow) > e.peakActiveWorkers.Load() {
+					e.peakActiveWorkers.Store(int64(activeNow))
+				}
 				// Periodically wake cond so tail-hedge idleMs/ETA thresholds or AIMD increases trigger promptly.
 				if e.activeWorkers < minInt(e.effectiveConns, e.admittedConns) && e.hasUnfinishedWorkLocked() {
 					e.cond.Broadcast()
@@ -2348,6 +2374,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 					StealCount:         e.stealCount.Load(),
 					RecycleCount:       e.recycleCount.Load(),
 					ActiveWorkers:      activeNow,
+					PeakActiveWorkers:  int(e.peakActiveWorkers.Load()),
 					ReusedConns:        e.reusedConns.Load(),
 					HedgeWins:          e.hedgeWins.Load(),
 					CdnIPs:             e.dialer.getRecordedIPs(),
@@ -2573,8 +2600,7 @@ func (e *TurboEngine) Run() int {
 
 	stopTelemetry := e.startTelemetryAndWatchdog()
 
-	// Paced Wave Admission: launch first 16 threads immediately (zero Wi-Fi SYN collision!),
-	// then admit +16 every 50ms up to full targetConns (64 threads in 150ms, 128 threads in 350ms).
+	// Paced Wave Admission: Hyper-Turbo ramps +16/50ms; Extreme Full-Max already admitted 100% above.
 	waveStop := make(chan struct{})
 	var waveWg sync.WaitGroup
 	if e.acceptRanges && e.targetConns > e.admittedConns {
@@ -2790,6 +2816,8 @@ func (e *TurboEngine) Run() int {
 		RecycleCount:       e.recycleCount.Load(),
 		ReusedConns:        e.reusedConns.Load(),
 		HedgeWins:          e.hedgeWins.Load(),
+		ActiveWorkers:      int(e.peakActiveWorkers.Load()),
+		PeakActiveWorkers:  int(e.peakActiveWorkers.Load()),
 		CdnIPs:             e.dialer.getRecordedIPs(),
 		Segments:           segs,
 		SegmentsSummarized: summarized,

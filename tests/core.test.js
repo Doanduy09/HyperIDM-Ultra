@@ -1275,3 +1275,21 @@ test('v7.7.1 regression: probe 429 Retry-After, .hyper.json.tmp resume, sub-500m
   }
 });
 // [/VERIFIED-GOLDEN]
+
+test('v7.9.3 Extreme Full-Max: 128 admit immediately and >=128 pieces on mid/large ranged files', () => {
+  for (const mb of [8, 32, 256]) {
+    const job = new DownloadJob({ url: 'http://127.0.0.1/x.bin', maxConnections: 128 });
+    job.totalBytes = mb * 1024 * 1024;
+    job.acceptRanges = true;
+    job._initializeSegments();
+    job._startPacedWaveAdmission();
+    assert.equal(job._targetMaxConnections, 128);
+    assert.equal(job._admittedConnections, 128);
+    assert.ok(job.segments.length >= 128, `${mb}MB expected >=128 pieces, got ${job.segments.length}`);
+  }
+  const soft = new DownloadJob({ url: 'http://127.0.0.1/y.bin', maxConnections: 64 });
+  soft.totalBytes = 8 * 1024 * 1024;
+  soft.acceptRanges = true;
+  soft._initializeSegments();
+  assert.equal(soft._targetMaxConnections, 32);
+});

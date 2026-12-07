@@ -538,13 +538,16 @@ class DuytaiEngine(
 
     private fun initSegments(job: ManagedJob) {
         job.segments.clear()
-        if (!job.acceptRanges || job.totalBytes <= 512 * 1024) {
+        if (!job.acceptRanges || job.totalBytes <= 256 * 1024) {
             val end = if (job.totalBytes > 0) job.totalBytes - 1 else -1L
             job.segments.add(SegmentState(0, 0L, 0L, end))
             return
         }
-        val minChunk = 512 * 1024L
+        // Extreme Full-Max (128): smaller chunks so all connection slots can fire immediately
+        val extreme = job.maxConnections >= 128
+        val minChunk = if (extreme) 128 * 1024L else 512 * 1024L
         val count = min(job.maxConnections.toLong(), max(1L, job.totalBytes / minChunk)).toInt()
+        job.effectiveMaxConnections = if (extreme) job.maxConnections.coerceIn(1, 128) else job.effectiveMaxConnections
         val chunkSize = job.totalBytes / count
         for (i in 0 until count) {
             val start = i * chunkSize

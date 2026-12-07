@@ -2,7 +2,7 @@
   <img src="assets/duytai-logo-256.png" width="128" height="128" alt="Duytai Downloader Logo" />
 </p>
 
-<h1 align="center">Duytai Downloader (v7.9.2)</h1>
+<h1 align="center">Duytai Downloader (v7.9.3)</h1>
 
 <p align="center">
   <b>Động cơ tăng tốc tải xuống đa nền tảng — Kiến trúc Hybrid Native có Chữ Ký Số (Code Signing) cho Windows, macOS & Android</b>
@@ -12,7 +12,7 @@
 
 ## ⚙️ Cấu Hình Hệ Thống & Thông Số Kỹ Thuật Theo Từng Nền Tảng
 
-Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.2**:
+Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.3**:
 
 | Thông Số Cấu Hình | **Windows (Desktop 64-Bit)** | **macOS (Universal App)** | **Android (Mobile Native)** |
 | :--- | :--- | :--- | :--- |
@@ -30,11 +30,11 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 
 ---
 
-## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.2)
+## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.3)
 
 1. **Wave-0 Parallel Segment & Dynamic Work-Stealing**:
    - Chia tệp thành tối đa **64 hoặc 128 phân đoạn** ngay sau bước `HEAD` / `Range: bytes=0-0`.
-   - Mặc định **128 luồng Extreme**; SmartCap tự hạ còn 1 / 16 / 32 khi file nhỏ (`<256KB` / `<2MB` / `<16MB`) — cùng ngưỡng trên JS và Go.
+   - Mặc định **128 luồng Extreme Full-Max**: admit đủ 128 socket ngay (không ramp), SmartCap chỉ hạ còn 1 khi file `<256KB`. Mode 64 vẫn soft-cap 16/32 cho file nhỏ/trung bình.
    - Khi một luồng hoàn thành sớm, hệ thống tự động chia đôi phần còn lại của phân đoạn lớn nhất (`_tryStealFromLargestSegment`) để không bị nghẽn đơn luồng ở cuối tệp.
 2. **Google "The Tail at Scale" Hedged Racing**:
    - Tự động phát hiện phân đoạn bị treo (`> 900 ms` không nhận dữ liệu) hoặc chạy chậm ở đuôi tệp, phóng luồng đua dự phòng sang IP biên khác; bên nào nhận dữ liệu hợp lệ trước sẽ chiếm quyền ghi nguyên tử.

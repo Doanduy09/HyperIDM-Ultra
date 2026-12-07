@@ -686,6 +686,16 @@ class DownloadJob extends EventEmitter {
     this._reusedConns = 0;
     this._admittedConnections = this.maxConnections;
     this._waveTimer = null;
+    this.peakActiveWorkers = 0;
+  }
+
+  _isExtremeFullMax() {
+    return this.maxConnections >= 128;
+  }
+
+  _noteActiveWorkers(n) {
+    const v = Math.max(0, Number(n) || 0);
+    if (v > (this.peakActiveWorkers || 0)) this.peakActiveWorkers = v;
   }
 
   toJSON() {
@@ -696,6 +706,8 @@ class DownloadJob extends EventEmitter {
     const displaySegs = segmentsSummarized
       ? summarizeSegments(this.segments, 64, 0)
       : this.segments;
+    const liveWorkers = this._nativeTurboProc ? this._nativeActiveWorkers : this.activeWorkers.size;
+    this._noteActiveWorkers(liveWorkers);
     return {
       id: this.id,
       url: this.url,
@@ -711,6 +723,8 @@ class DownloadJob extends EventEmitter {
       downloadedBytes: this.downloadedBytes,
       progress,
       maxConnections: this.maxConnections,
+      effectiveMaxConnections: this.effectiveMaxConnections || this.maxConnections,
+      admittedConnections: this._admittedConnections || this.maxConnections,
       videoQuality: this.videoQuality,
       acceptRanges: this.acceptRanges,
       etag: this.etag,
@@ -728,7 +742,8 @@ class DownloadJob extends EventEmitter {
       lastTryTime: this.lastTryTime || '',
       stealCount: this.stealCount,
       recycleCount: this.recycleCount,
-      activeWorkers: this._nativeTurboProc ? this._nativeActiveWorkers : this.activeWorkers.size,
+      activeWorkers: liveWorkers,
+      peakActiveWorkers: this.peakActiveWorkers || liveWorkers,
       reusedConns: this._reusedConns || 0,
       hedgeWins: this.hedgeWins || 0,
       speedHistory: this.speedHistory.slice(-40),
@@ -966,6 +981,7 @@ class DownloadJob extends EventEmitter {
           this._initializeSegments();
           this._journalLoaded = true;
         }
+        this.peakActiveWorkers = 0;
       } else {
         this._resolveCdnPool(this.finalUrl).catch(() => {});
       }
@@ -1210,7 +1226,13 @@ class DownloadJob extends EventEmitter {
           this.etaSeconds = typeof ev.etaSeconds === 'number' ? ev.etaSeconds : null;
           if (typeof ev.stealCount === 'number') this.stealCount = ev.stealCount;
           if (typeof ev.recycleCount === 'number') this.recycleCount = ev.recycleCount;
-          if (typeof ev.activeWorkers === 'number') this._nativeActiveWorkers = ev.activeWorkers;
+          if (typeof ev.activeWorkers === 'number') {
+            this._nativeActiveWorkers = ev.activeWorkers;
+            this._noteActiveWorkers(ev.activeWorkers);
+          }
+          if (typeof ev.peakActiveWorkers === 'number') {
+            this.peakActiveWorkers = Math.max(this.peakActiveWorkers || 0, ev.peakActiveWorkers);
+          }
           if (typeof ev.reusedConns === 'number') this._reusedConns = ev.reusedConns;
           if (typeof ev.hedgeWins === 'number') this.hedgeWins = ev.hedgeWins;
           if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
@@ -2750,11 +2772,15 @@ class DownloadJob extends EventEmitter {
       return;
     }
 
-    // Smart Auto-Scaling theo dung lượng file để tối ưu TLS handshake vs max throughput
+    // Smart Auto-Scaling: Extreme (128) keeps FULL maxConnections except microscopic files.
+    // Hyper-Turbo (64) still soft-caps tiny/medium objects to avoid TLS handshake tax.
     let smartCap = this.maxConnections;
-    if (this.totalBytes < 256 * 1024) smartCap = 1;
-    else if (this.totalBytes < 2 * 1024 * 1024) smartCap = Math.min(this.maxConnections, 16);
-    else if (this.totalBytes < 16 * 1024 * 1024) smartCap = Math.min(this.maxConnections, 32);
+    if (this.totalBytes < 256 * 1024) {
+      smartCap = 1;
+    } else if (!this._isExtremeFullMax()) {
+      if (this.totalBytes < 2 * 1024 * 1024) smartCap = Math.min(this.maxConnections, 16);
+      else if (this.totalBytes < 16 * 1024 * 1024) smartCap = Math.min(this.maxConnections, 32);
+    }
     this._targetMaxConnections = Math.max(1, smartCap);
     this.effectiveMaxConnections = this._targetMaxConnections;
 
@@ -2784,15 +2810,30 @@ class DownloadJob extends EventEmitter {
     }
 
     this._firstPendingIdx = 0;
-    // Option 1 Bounded Keep-Alive Work-Queue for >= 16MB files:
-    // Workers finish bounded chunks to exact EOF -> reuse warm Keep-Alive TLS sockets (0ms handshake) & naturally balance fast/slow pipes!
-    if (this.totalBytes >= 16 * 1024 * 1024 && this._targetMaxConnections > 1) {
+    // Option 1 Bounded Keep-Alive Work-Queue:
+    // Extreme Full-Max opens the frontier earlier (>=4MB) so 128 workers have work immediately.
+    const boundedFloor = this._isExtremeFullMax() ? (4 * 1024 * 1024) : (16 * 1024 * 1024);
+    if (this.totalBytes >= boundedFloor && this._targetMaxConnections > 1) {
       const targetCap = this._targetMaxConnections || this.maxConnections;
       const fair = Math.floor(this.totalBytes / (targetCap * 4));
-      const minB = this.totalBytes >= 256 * 1024 * 1024 ? (2 * 1024 * 1024) : (1024 * 1024);
-      const maxB = this.totalBytes >= 1024 * 1024 * 1024 ? (8 * 1024 * 1024) : (4 * 1024 * 1024);
+      // Extreme Full-Max: smaller chunks so >= targetCap parallel pieces stay available immediately
+      const extreme = this._isExtremeFullMax();
+      const minB = extreme
+        ? (this.totalBytes >= 256 * 1024 * 1024
+          ? (512 * 1024)
+          : (this.totalBytes >= 32 * 1024 * 1024 ? (256 * 1024) : (64 * 1024)))
+        : (this.totalBytes >= 256 * 1024 * 1024 ? (2 * 1024 * 1024) : (1024 * 1024));
+      const maxB = extreme
+        ? (this.totalBytes >= 1024 * 1024 * 1024 ? (4 * 1024 * 1024) : (2 * 1024 * 1024))
+        : (this.totalBytes >= 1024 * 1024 * 1024 ? (8 * 1024 * 1024) : (4 * 1024 * 1024));
       const rawChunk = Math.max(minB, Math.min(maxB, fair));
-      const boundedChunk = Math.max(rawChunk, Math.ceil(this.totalBytes / 256));
+      const minPieces = extreme ? Math.max(targetCap * 2, 256) : 256;
+      let boundedChunk = Math.max(rawChunk, Math.ceil(this.totalBytes / minPieces));
+      if (extreme) {
+        // Cap piece size so we can open >= targetCap parallel sockets whenever the file is large enough.
+        const maxPieceForFullCap = Math.max(64 * 1024, Math.floor(this.totalBytes / targetCap));
+        boundedChunk = Math.max(64 * 1024, Math.min(boundedChunk, maxPieceForFullCap));
+      }
       const numChunks = Math.max(1, Math.ceil(this.totalBytes / boundedChunk));
       for (let i = 0; i < numChunks; i++) {
         const start = i * boundedChunk;
@@ -2814,8 +2855,16 @@ class DownloadJob extends EventEmitter {
     }
 
     let splitMin = this._minSplitSize;
-    if (this.totalBytes < 4 * 1024 * 1024) splitMin = 128 * 1024;
-    else if (this.totalBytes < 16 * 1024 * 1024) splitMin = 256 * 1024;
+    if (this._isExtremeFullMax()) {
+      // Pack as many pieces as maxConnections allows (floor 64KB) so Extreme saturates immediately.
+      const targetCap = this._targetMaxConnections || this.maxConnections;
+      splitMin = Math.max(64 * 1024, Math.floor(this.totalBytes / Math.max(1, targetCap)));
+      splitMin = Math.min(splitMin, 256 * 1024);
+    } else if (this.totalBytes < 4 * 1024 * 1024) {
+      splitMin = 128 * 1024;
+    } else if (this.totalBytes < 16 * 1024 * 1024) {
+      splitMin = 256 * 1024;
+    }
     const count = Math.min(
       this._targetMaxConnections || this.maxConnections,
       Math.max(1, Math.floor(this.totalBytes / splitMin))
@@ -2894,7 +2943,8 @@ class DownloadJob extends EventEmitter {
       this._waveTimer = null;
     }
     const targetCap = this._targetMaxConnections || this.maxConnections;
-    if (!this.acceptRanges || targetCap <= 16) {
+    // Extreme Full-Max: admit ALL sockets immediately so peakActiveWorkers == maxConnections
+    if (!this.acceptRanges || targetCap <= 16 || this._isExtremeFullMax()) {
       this._admittedConnections = targetCap;
       return;
     }
@@ -2933,7 +2983,7 @@ class DownloadJob extends EventEmitter {
     const rawLimit = this.effectiveMaxConnections || this.maxConnections;
     const connLimit = Math.max(1, Math.min(rawLimit, this._admittedConnections || rawLimit));
     let spawnedThisWave = 0;
-    const waveBatch = 32;
+    const waveBatch = this._isExtremeFullMax() ? 128 : 32;
     let hasMorePending = false;
 
     for (const seg of this.segments) {
