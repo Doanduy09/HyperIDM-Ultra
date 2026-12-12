@@ -11,8 +11,8 @@ android {
         applicationId = "com.doanduy.duytai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 70906
-        versionName = "7.9.6"
+        versionCode = 70907
+        versionName = "7.9.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

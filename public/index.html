@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Duytai Downloader v7.9.6 — Cross-Platform 64/128-Thread Engine</title>
+  <title>Duytai Downloader v7.9.7 — Cross-Platform 64/128-Thread Engine</title>
   <link rel="icon" type="image/png" href="/logo.png" />
   <style>
     :root[data-theme="light"] {
@@ -1182,7 +1182,7 @@
     <div class="menu-left">
       <div class="app-icon-badge" style="display:flex;align-items:center;gap:6px;">
         <img src="/logo.png" alt="D" style="width:18px;height:18px;border-radius:4px;" />
-        <span id="brandVersionLabel">Duytai v7.9.6</span>
+        <span id="brandVersionLabel">Duytai v7.9.7</span>
       </div>
 
       <div class="menu-wrap">
@@ -1466,7 +1466,7 @@
   <div class="modal-backdrop" id="progressModalBackdrop">
     <div class="idm-dialog">
       <div class="dialog-titlebar">
-        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.9.6</span>
+        <span id="dlgWindowTitle">⚡ Đang tải xuống — Duytai 64-Bit v7.9.7</span>
         <button class="dialog-close" onclick="closeProgressDialog()">✕</button>
       </div>
 
@@ -1666,7 +1666,7 @@
   <div class="modal-backdrop" id="optionsModalBackdrop">
     <div class="idm-dialog" style="width: 560px;">
       <div class="dialog-titlebar">
-        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.9.6</span>
+        <span>⚙️ Tùy chọn cấu hình Duytai 64-Bit v7.9.7</span>
         <button class="dialog-close" onclick="closeModal('optionsModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -1706,7 +1706,7 @@
   <div class="modal-backdrop" id="compareModalBackdrop">
     <div class="idm-dialog" style="width: 760px;">
       <div class="dialog-titlebar">
-        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.9.6</span>
+        <span>⚡ Cấu hình & Kiến trúc Động cơ Duytai v7.9.7</span>
         <button class="dialog-close" onclick="closeModal('compareModalBackdrop')">✕</button>
       </div>
       <div class="dialog-body">
@@ -2440,7 +2440,7 @@
       };
 
       const pct = Number(job.progress || 0).toFixed(2);
-      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.9.6`;
+      document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.9.7`;
       document.getElementById('dlgUrl').textContent = job.finalUrl || job.url;
       document.getElementById('dlgFileName').textContent = `${job.fileName} (${job.saveDir || defaultSaveDir})`;
       document.getElementById('dlgStatus').textContent = job.recoveryAt

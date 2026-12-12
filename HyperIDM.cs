@@ -28,9 +28,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
 [assembly: AssemblyTrademark("Duytai")]
-[assembly: AssemblyVersion("7.9.6.0")]
-[assembly: AssemblyFileVersion("7.9.6.0")]
-[assembly: AssemblyInformationalVersion("7.9.6")]
+[assembly: AssemblyVersion("7.9.7.0")]
+[assembly: AssemblyFileVersion("7.9.7.0")]
+[assembly: AssemblyInformationalVersion("7.9.7")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDM
@@ -2499,9 +2499,14 @@ namespace HyperIDM
             if (e.Button == MouseButtons.Left && e.Clicks == 1 && (ModifierKeys & Keys.Shift) == 0)
             {
                 HitTestInfo hit = HitTest(e.X, e.Y);
-                if (hit.RowIndex >= 0 && hit.ColumnIndex > 0)
+                int right = ClientSize.Width - (VerticalScrollBar.Visible ? VerticalScrollBar.Width : 0);
+                int bottom = ClientSize.Height - (HorizontalScrollBar.Visible ? HorizontalScrollBar.Height : 0);
+                bool startsBelowRows = hit.Type == DataGridViewHitTestType.None && e.X >= 0 && e.X < right &&
+                    e.Y >= ColumnHeadersHeight && e.Y < bottom && IsBelowLastRow(e.Y);
+                if ((hit.RowIndex >= 0 && hit.ColumnIndex > 0) || startsBelowRows)
                 {
-                    anchorRow = hit.RowIndex;
+                    // Rows.Count is a sentinel for the space after the final row.
+                    anchorRow = startsBelowRows ? Rows.Count : hit.RowIndex;
                     mouseDownPoint = e.Location;
                     additiveRange = (ModifierKeys & Keys.Control) != 0;
                     initialSelection.Clear();
@@ -2597,16 +2602,26 @@ namespace HyperIDM
             SelectRangeAt(point, false);
         }
 
+        private bool IsBelowLastRow(int y)
+        {
+            int lastRow = Rows.Count - 1;
+            return lastRow >= 0 && Rows[lastRow].Displayed && y >= GetRowDisplayRectangle(lastRow, true).Bottom;
+        }
+
         private void SelectRangeAt(Point point, bool force)
         {
-            if (anchorRow < 0 || anchorRow >= Rows.Count) return;
+            if (anchorRow < 0 || anchorRow > Rows.Count) return;
             int first = FirstDisplayedScrollingRowIndex;
             if (first < 0) return;
             int last = Math.Min(Rows.Count - 1, first + Math.Max(1, DisplayedRowCount(true)) - 1);
             int right = ClientSize.Width - (VerticalScrollBar.Visible ? VerticalScrollBar.Width : 0);
             int x = Math.Max(1, Math.Min(point.X, right - 2));
             int endpoint = HitTest(x, point.Y).RowIndex;
-            if (endpoint < 0) endpoint = point.Y < ColumnHeadersHeight ? first : last;
+            if (endpoint < 0)
+            {
+                if (point.Y < ColumnHeadersHeight) endpoint = first;
+                else endpoint = IsBelowLastRow(point.Y) ? Rows.Count : last;
+            }
             if (!force && endpoint == rangeEnd) return;
             rangeEnd = endpoint;
             int lower = Math.Min(anchorRow, endpoint);
