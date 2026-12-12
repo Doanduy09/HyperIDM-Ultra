@@ -17,6 +17,10 @@ on:
         required: false
         default: ''
         type: string
+      windows_only:
+        description: 'Chỉ build Windows và extension, không cần runner macOS hoặc APK Android'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,12 +28,13 @@ permissions:
 
 # One active build per ref — force-push / retag cancels the previous run cleanly.
 concurrency:
-  group: duytai-release-${{ github.ref }}
-  cancel-in-progress: true
+  group: duytai-release-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.publish_release && 'publish' || 'build' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || !inputs.publish_release }}
 
 jobs:
   build-macos:
     name: Build macOS Universal (.dmg)
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     runs-on: macos-14
     timeout-minutes: 45
     # GitHub macOS runners sometimes never acquire (capacity). Do not fail the whole workflow —
@@ -74,6 +79,7 @@ jobs:
 
   build-android:
     name: Build, Sign & Test Android Release (.apk)
+    if: github.event_name != 'workflow_dispatch' || !inputs.windows_only
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -189,16 +195,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed to compile Duytai-Setup.exe" }
           & .\Sign-Duytai.ps1 -TargetPaths @(".\Duytai-Setup.exe")
           Get-AuthenticodeSignature .\Duytai.exe, .\Duytai-Setup.exe | Format-Table Path, Status, StatusMessage -AutoSize
+          Compress-Archive -Path .\extension\* -DestinationPath .\Duytai-Browser-Extension.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           name: Duytai-Windows
           path: |
             Duytai.exe
             Duytai-Setup.exe
+            Duytai-Browser-Extension.zip
+          if-no-files-found: error
 
   publish-release:
     needs: [build-macos, build-android, build-windows]
-    if: always() && (needs.build-windows.result == 'success') && (needs.build-android.result == 'success') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
+    if: always() && !inputs.windows_only && (needs.build-windows.result == 'success') && (needs.build-android.result == 'success') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -258,4 +267,57 @@ jobs:
           else
             gh release create "$TAG" release_bundle/* --title "Duytai ${TAG} — Cross-Platform Official Release (Windows + macOS + Android)" --notes-file "$NOTES_FILE" --latest
           fi
+
+  publish-windows-release:
+    needs: build-windows
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.windows_only
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: Duytai-Windows
+          path: release_bundle
+      - name: Verify Windows assets and publish desktop release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAG="v${PKG_VER}"
+          if [[ -n "${INPUT_TAG:-}" && "${INPUT_TAG}" != "$TAG" ]]; then
+            echo "::error::Expected tag $TAG for the version being built."
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Choose a new package version before publishing."
+            exit 1
+          fi
+          TAG_REF=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          if [[ -n "$TAG_REF" ]]; then
+            TAG_SHA=$(printf '%s\n' "$TAG_REF" | tail -n 1 | cut -f1)
+            if [[ "$TAG_SHA" != "$GITHUB_SHA" ]]; then
+              echo "::error::Existing tag $TAG points to another commit."
+              exit 1
+            fi
+          fi
+
+          (
+            cd release_bundle
+            sha256sum Duytai-Setup.exe Duytai.exe Duytai-Browser-Extension.zip > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          NOTES="docs/release-notes/${TAG}.md"
+          if [[ ! -f "$NOTES" ]]; then
+            NOTES=desktop-release-notes.md
+            printf '%s\n' 'Windows x64 and browser extension build.' \
+              'Download Duytai-Setup.exe to install. SHA256SUMS.txt lists the published asset checksums.' > "$NOTES"
+          fi
+          gh release create "$TAG" release_bundle/* --draft --target "$GITHUB_SHA" \
+            --title "Duytai ${TAG} — Windows + Browser Extension" --notes-file "$NOTES"
+          gh release edit "$TAG" --draft=false --latest
+
 # [/VERIFIED-GOLDEN]

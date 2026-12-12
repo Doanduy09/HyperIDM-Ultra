@@ -1,6 +1,6 @@
 {
   "name": "duytai-downloader",
-  "version": "7.9.4",
+  "version": "7.9.5",
   "description": "Duytai 64-Bit — Extreme SmartCap + Full-Max 128 on large files (Windows, macOS, Android)",
   "main": "server.js",
   "bin": {
