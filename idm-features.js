@@ -428,13 +428,18 @@ const EXPIRED_RE = /HTTP (401|403|404|410)\b/;
 
 /**
  * IDM "Refresh download address", but safe: probes the new URL and refuses it unless the size matches
- * (and ETag/Last-Modified, when both servers send them). Segments, sparse file and .hyper.json are kept;
+ * Partial data also requires the same origin/path and a matching strong ETag unless forced.
+ * Segments, sparse file and .hyper.json are kept;
  * only finalUrl changes and per-segment retry counters are reset. Resumes if it was running or errored.
  */
-async function refreshJobUrl(job, newUrl, { force = false, resume = true } = {}) {
+async function refreshJobUrl(job, newUrl, { force = false, resume = true, refreshHeaders } = {}) {
   if (!/^https?:\/\//i.test(newUrl || '')) throw new Error('URL mới không hợp lệ');
   const prevHeaders = { ...(job.headers || {}) };
   const prevOrigin = job._headersOrigin;
+  if (refreshHeaders) {
+    job.headers = refreshHeaders;
+    job._headersOrigin = new URL(newUrl).origin;
+  }
   let meta;
   try {
     meta = await job._probeUrl(newUrl);
@@ -455,11 +460,21 @@ async function refreshJobUrl(job, newUrl, { force = false, resume = true } = {})
     const etagDiff = job.etag && meta.etag && job.etag.replace(/^W\//, '') !== meta.etag.replace(/^W\//, '');
     const lmDiff = job.lastModified && meta.lastModified && job.lastModified !== meta.lastModified;
     if (etagDiff || lmDiff) restoreAndThrow('ETag hoặc Last-Modified đã thay đổi — nội dung nguồn khác tệp cũ (dùng force để bỏ qua)');
+    if (job.downloadedBytes > 0) {
+      const previous = new URL(job.finalUrl || job.url);
+      const next = new URL(meta.finalUrl || newUrl);
+      const sameResource = previous.origin === next.origin && previous.pathname === next.pathname;
+      const strongMatch = typeof job.etag === 'string' && /^"[^"]*"$/.test(job.etag) && job.etag === meta.etag;
+      if (!sameResource || !strongMatch) {
+        restoreAndThrow('Chưa xác minh được tệp cũ và link mới là cùng nội dung. Giữ dữ liệu đã tải, hãy kiểm tra link hoặc tạo lượt tải mới.');
+      }
+    }
   }
   if (job.totalBytes > 0 && !meta.acceptRanges) restoreAndThrow('Link mới không hỗ trợ Range — không thể tải tiếp');
 
   const wasRunning = job.status === 'downloading' || job.status === 'probing';
   const wasError = job.status === 'error';
+  const wasWaitingForLink = job.status === 'paused' && job.linkExpired;
   if (wasRunning) await job.pause();
 
   job.finalUrl = meta.finalUrl;
@@ -468,10 +483,11 @@ async function refreshJobUrl(job, newUrl, { force = false, resume = true } = {})
   if (meta.lastModified) job.lastModified = meta.lastModified;
   for (const s of job.segments) { s.retries = 0; if (s.status === 'downloading' || s.status === 'error') s.status = 'pending'; }
   job.error = null;
+  job.linkExpired = false;
   if (wasError) job.status = 'paused';
   await job._saveStateJournal();
   job.emit('update', job.toJSON());
-  if (resume && (wasRunning || wasError)) job.start();
+  if (resume && (wasRunning || wasError || wasWaitingForLink)) job.start();
   return { finalUrl: job.finalUrl, totalBytes: meta.totalBytes };
 }
 

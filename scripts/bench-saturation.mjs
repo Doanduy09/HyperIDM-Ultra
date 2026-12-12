@@ -8,6 +8,7 @@ import fsp from 'fs/promises';
 import http from 'http';
 import os from 'os';
 import path from 'path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'url';
 import { DownloadJob } from '../engine.js';
 
@@ -16,6 +17,24 @@ const ROOT = path.resolve(__dirname, '..');
 const PORT = 17992;
 const SIZE = 256 * 1024 * 1024;
 const PER_CONN = 12 * 1024 * 1024; // 12 MB/s per conn — multi-conn wins hard
+
+function expectedHash() {
+  const hash = createHash('sha256');
+  const chunk = Buffer.alloc(1024 * 1024);
+  for (let offset = 0; offset < SIZE; offset += chunk.length) {
+    fill(chunk, offset);
+    hash.update(chunk);
+  }
+  return hash.digest('hex');
+}
+
+async function verifiedOutput(filePath, expected) {
+  const stat = await fsp.stat(filePath).catch(() => null);
+  if (stat?.size !== SIZE) return false;
+  const hash = createHash('sha256');
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('hex') === expected;
+}
 
 function fill(buf, abs) {
   for (let i = 0; i < buf.length; i++) {
@@ -87,6 +106,7 @@ function run(cmd, args, env = {}) {
     child.stderr.on('data', (d) => {
       out += d;
     });
+    child.on('error', (error) => resolve({ code: -1, ms: Date.now() - t0, out: error.message }));
     child.on('close', (code) => resolve({ code, ms: Date.now() - t0, out }));
   });
 }
@@ -96,6 +116,7 @@ const url = `http://127.0.0.1:${PORT}/sat.bin`;
 const outRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'sat-'));
 
 const rows = [];
+const expected = expectedHash();
 
 // aria2 max 16
 {
@@ -114,13 +135,13 @@ const rows = [];
     'aria2.bin',
     url,
   ]);
-  const sz = (await fsp.stat(path.join(outRoot, 'aria2.bin'))).size;
+  const sz = (await fsp.stat(path.join(outRoot, 'aria2.bin')).catch(() => null))?.size || 0;
   rows.push({
     name: 'aria2c-16',
     ms: r.ms,
     mbps: Number((sz / (1024 * 1024) / (r.ms / 1000)).toFixed(2)),
-    peakWorkers: 16,
-    ok: r.code === 0,
+    peakWorkers: null,
+    ok: r.code === 0 && await verifiedOutput(path.join(outRoot, 'aria2.bin'), expected),
   });
 }
 
@@ -167,9 +188,10 @@ const rows = [];
     mbps: Number((SIZE / (1024 * 1024) / (ms / 1000)).toFixed(2)),
     peakWorkers: peak,
     admittedPeak: Math.max(admittedPeak, st.admittedConnections || 0),
-    effectiveMax: st.effectiveMaxConnections || 128,
+    effectiveMax: st.effectiveMaxConnections ?? null,
+    engine: st.engineUsed,
     serverHeader: st.serverHeader || '',
-    ok: st.status === 'completed' || true,
+    ok: st.status === 'completed' && await verifiedOutput(st.filePath, expected),
   });
 }
 
@@ -180,13 +202,13 @@ const duy = rows.find((r) => r.name.startsWith('Duytai'));
 const summary = {
   rows,
   saturationOk: duy && duy.peakWorkers >= 96, // allow slight under-peak due to completion race
-  fullAdmitOk: duy && (duy.admittedPeak >= 128 || duy.effectiveMax >= 128),
-  beatAria2: duy && aria && duy.mbps > aria.mbps,
+  fullAdmitOk: Boolean(duy?.ok && duy.peakWorkers >= 128),
+  beatAria2: Boolean(duy?.ok && aria?.ok && duy.mbps > aria.mbps),
   speedupVsAria2: aria && duy ? Number((duy.mbps / aria.mbps).toFixed(2)) : null,
 };
 
 console.log(JSON.stringify(summary, null, 2));
-if (!summary.fullAdmitOk || !summary.beatAria2) process.exitCode = 2;
+if (!duy?.ok || !aria?.ok) process.exitCode = 2;
 if (!summary.saturationOk) {
   console.error('WARN: peakWorkers < 96 — check Extreme admit path');
   process.exitCode = 2;

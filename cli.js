@@ -8,8 +8,8 @@ const { version } = require('./package.json');
 async function main() {
   const url = process.argv[2];
   if (!url || url === '--help' || url === '-h') {
-    console.log(`Duytai v${version} CLI — 64/128-Thread Download Accelerator`);
-    console.log('Usage: duytai-cli <http(s)://url> [maxConnections=128] [saveDir]');
+    console.log(`Duytai v${version} CLI — Auto Max Download Accelerator`);
+    console.log('Usage: duytai-cli <http(s)://url> [auto|1..128] [saveDir]');
     process.exit(url ? 0 : 1);
   }
   if (url === '--version' || url === '-v') {
@@ -20,13 +20,15 @@ async function main() {
     console.error(`❌ Invalid URL (must start with http:// or https://): ${url}`);
     process.exit(1);
   }
-  const maxConnections = Math.max(1, Math.min(128, parseInt(process.argv[3] || '128', 10) || 128));
+  const mode = (process.argv[3] || 'auto').toLowerCase();
+  const maxConnections = Math.max(1, Math.min(128, parseInt(mode, 10) || 128));
   const saveDir = process.argv[4] || path.join(os.homedir(), 'Downloads', 'Duytai');
 
-  console.log(`\n⚡ [Duytai v${version} 64-Bit] Starting download with ${maxConnections} parallel connections...`);
+  const profile = mode === 'auto' ? 'Auto Max' : `${maxConnections} fixed connections`;
+  console.log(`\n⚡ [Duytai v${version} 64-Bit] Starting download with ${profile}...`);
   console.log(`🔗 URL: ${url}`);
 
-  const job = new DownloadJob({ url, maxConnections, saveDir });
+  const job = new DownloadJob({ url, maxConnections, connectionMode: mode === 'auto' ? 'auto' : 'manual', saveDir });
   let settled = false;
 
   const onSignal = async () => {
@@ -70,6 +72,10 @@ async function main() {
     console.log(`🚀 Avg Speed  : ${avgMBps} MB/s (${(avgMBps * 8).toFixed(1)} Mbps) | Peak: ${peakMBps} MB/s`);
     console.log(`🌐 CDN IPs    : ${(state.cdnIps || []).join(', ')}`);
     console.log(`⚡ Work-Steals: ${state.stealCount}\n`);
+    if (process.env.DUYTAI_BENCH_METRICS === '1') {
+      const { engineUsed, peakActiveWorkers, totalBytes, filePath } = state;
+      console.log('DUYTAI_METRICS ' + JSON.stringify({ engineUsed, peakActiveWorkers, totalBytes, filePath }));
+    }
     process.exit(0);
   });
 

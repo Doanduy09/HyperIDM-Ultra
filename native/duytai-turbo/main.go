@@ -49,6 +49,8 @@ type StartConfig struct {
 	FileName            string            `json:"fileName"`
 	StateFilePath       string            `json:"stateFilePath"`
 	MaxConnections      int               `json:"maxConnections"`
+	AutoMax             bool              `json:"autoMax"`
+	ConnectionBudget    int               `json:"connectionBudget"`
 	MaxBytesLimit       int64             `json:"maxBytesLimit"`
 	Headers             map[string]string `json:"headers"`
 	HeadersOrigin       string            `json:"headersOrigin"`
@@ -103,37 +105,40 @@ type SegmentSummary struct {
 }
 
 type OutEvent struct {
-	Type              string           `json:"type"`
-	Proto             int              `json:"proto,omitempty"`
-	Version           string           `json:"version,omitempty"`
-	FinalURL          string           `json:"finalUrl,omitempty"`
-	FileName          string           `json:"fileName,omitempty"`
-	FilePath          string           `json:"filePath,omitempty"`
-	TotalBytes        int64            `json:"totalBytes,omitempty"`
-	ProbeTotalBytes   int64            `json:"probeTotalBytes,omitempty"`
-	DownloadedBytes   int64            `json:"downloadedBytes,omitempty"`
-	AcceptRanges      bool             `json:"acceptRanges,omitempty"`
-	ETag              string           `json:"etag,omitempty"`
-	LastModified      string           `json:"lastModified,omitempty"`
-	MimeType          string           `json:"mimeType,omitempty"`
-	ServerHeader      string           `json:"serverHeader,omitempty"`
-	Protocol          string           `json:"protocol,omitempty"`
-	CurrentSpeedBps   int64            `json:"currentSpeedBps,omitempty"`
-	PeakSpeedBps      int64            `json:"peakSpeedBps,omitempty"`
-	EtaSeconds        *int64           `json:"etaSeconds,omitempty"`
-	ElapsedMs         int64            `json:"elapsedMs,omitempty"`
-	StealCount         int64            `json:"stealCount,omitempty"`
-	RecycleCount       int64            `json:"recycleCount,omitempty"`
-	ActiveWorkers      int              `json:"activeWorkers,omitempty"`
-	PeakActiveWorkers  int              `json:"peakActiveWorkers,omitempty"`
-	ReusedConns        int64            `json:"reusedConns,omitempty"`
-	HedgeWins          int64            `json:"hedgeWins,omitempty"`
-	CdnIPs             []string         `json:"cdnIps,omitempty"`
-	Segments          []SegmentSummary `json:"segments,omitempty"`
-	SegmentsSummarized bool            `json:"segmentsSummarized,omitempty"`
-	StatusCode        int              `json:"statusCode,omitempty"`
-	Reason            string           `json:"reason,omitempty"`
-	Error             string           `json:"error,omitempty"`
+	Type                 string           `json:"type"`
+	Proto                int              `json:"proto,omitempty"`
+	Version              string           `json:"version,omitempty"`
+	FinalURL             string           `json:"finalUrl,omitempty"`
+	FileName             string           `json:"fileName,omitempty"`
+	FilePath             string           `json:"filePath,omitempty"`
+	TotalBytes           int64            `json:"totalBytes,omitempty"`
+	ProbeTotalBytes      int64            `json:"probeTotalBytes,omitempty"`
+	DownloadedBytes      int64            `json:"downloadedBytes,omitempty"`
+	AcceptRanges         bool             `json:"acceptRanges,omitempty"`
+	ETag                 string           `json:"etag,omitempty"`
+	LastModified         string           `json:"lastModified,omitempty"`
+	MimeType             string           `json:"mimeType,omitempty"`
+	ServerHeader         string           `json:"serverHeader,omitempty"`
+	Protocol             string           `json:"protocol,omitempty"`
+	CurrentSpeedBps      int64            `json:"currentSpeedBps,omitempty"`
+	PeakSpeedBps         int64            `json:"peakSpeedBps,omitempty"`
+	EtaSeconds           *int64           `json:"etaSeconds,omitempty"`
+	ElapsedMs            int64            `json:"elapsedMs,omitempty"`
+	StealCount           int64            `json:"stealCount,omitempty"`
+	RecycleCount         int64            `json:"recycleCount,omitempty"`
+	ActiveWorkers        int              `json:"activeWorkers,omitempty"`
+	EffectiveConnections int              `json:"effectiveConnections,omitempty"`
+	ConnectionReason     string           `json:"connectionReason,omitempty"`
+	PeakActiveWorkers    int              `json:"peakActiveWorkers,omitempty"`
+	ReusedConns          int64            `json:"reusedConns,omitempty"`
+	HedgeWins            int64            `json:"hedgeWins,omitempty"`
+	HedgeBytes           int64            `json:"hedgeBytes,omitempty"`
+	CdnIPs               []string         `json:"cdnIps,omitempty"`
+	Segments             []SegmentSummary `json:"segments,omitempty"`
+	SegmentsSummarized   bool             `json:"segmentsSummarized,omitempty"`
+	StatusCode           int              `json:"statusCode,omitempty"`
+	Reason               string           `json:"reason,omitempty"`
+	Error                string           `json:"error,omitempty"`
 }
 
 // nonBlockingEmitter writes NDJSON frames to stdout without letting a slow parent stall workers.
@@ -348,6 +353,8 @@ type TurboEngine struct {
 	effectiveConns    int
 	admittedConns     int
 	targetConns       int
+	connectionBudget  int
+	connectionReason  string
 	activeWorkers     int
 	activeHedges      int
 	rateLimitUntilMs  int64
@@ -369,6 +376,8 @@ type TurboEngine struct {
 	recycleCount      atomic.Int64
 	reusedConns       atomic.Int64
 	hedgeWins         atomic.Int64
+	hedgeBytes        atomic.Int64
+	slowWrites        atomic.Int64
 
 	wg            sync.WaitGroup
 	journalMu     sync.Mutex
@@ -381,6 +390,9 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 	}
 	if cfg.MaxConnections > 128 {
 		cfg.MaxConnections = 128
+	}
+	if cfg.ConnectionBudget < 1 || cfg.ConnectionBudget > cfg.MaxConnections {
+		cfg.ConnectionBudget = cfg.MaxConnections
 	}
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = defaultUserAgent
@@ -452,24 +464,25 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 	}
 
 	e := &TurboEngine{
-		cfg:            cfg,
-		emitter:        emitter,
-		dialer:         dialer,
-		limiter:        newTokenBucket(cfg.InitialLimitBps),
-		sessionCache:   sessCache,
-		transports:     transports,
-		clients:        clients,
-		origHeaders:    origHeaders,
-		initialOrigin:  initOrigin,
-		ctx:            ctx,
-		cancelCtx:      cancel,
-		finalURL:       cfg.FinalURL,
-		fileName:       cfg.FileName,
-		filePath:       cfg.FilePath,
-		stateFilePath:  cfg.StateFilePath,
-		effectiveConns: cfg.MaxConnections,
-		admittedConns:  minInt(16, cfg.MaxConnections),
-		targetConns:    cfg.MaxConnections,
+		cfg:              cfg,
+		emitter:          emitter,
+		dialer:           dialer,
+		limiter:          newTokenBucket(cfg.InitialLimitBps),
+		sessionCache:     sessCache,
+		transports:       transports,
+		clients:          clients,
+		origHeaders:      origHeaders,
+		initialOrigin:    initOrigin,
+		ctx:              ctx,
+		cancelCtx:        cancel,
+		finalURL:         cfg.FinalURL,
+		fileName:         cfg.FileName,
+		filePath:         cfg.FilePath,
+		stateFilePath:    cfg.StateFilePath,
+		effectiveConns:   cfg.MaxConnections,
+		admittedConns:    minInt(16, cfg.MaxConnections),
+		targetConns:      cfg.MaxConnections,
+		connectionBudget: cfg.ConnectionBudget,
 	}
 	e.cond = sync.NewCond(&e.mu)
 	if e.finalURL == "" {
@@ -1560,6 +1573,7 @@ func (e *TurboEngine) consumeStream(seg *Segment, resp *http.Response, wireEnd i
 			return errors.New("file handle closed")
 		}
 		written := 0
+		writeStarted := time.Now()
 		for written < len(coalesce) {
 			n, werr := f.WriteAt(coalesce[written:], coalesceOff+int64(written))
 			if werr != nil {
@@ -1569,6 +1583,9 @@ func (e *TurboEngine) consumeStream(seg *Segment, resp *http.Response, wireEnd i
 				return fmt.Errorf("%w: short zero-byte write", errDiskWrite)
 			}
 			written += n
+		}
+		if e.cfg.AutoMax && time.Since(writeStarted) > 75*time.Millisecond {
+			e.slowWrites.Add(1)
 		}
 		newCommitted := coalesceOff + int64(len(coalesce))
 		if newCommitted > seg.committed.Load() {
@@ -1785,7 +1802,9 @@ func (e *TurboEngine) executeHedgedTailRace(slot int, seg *Segment) {
 		return
 	}
 	buf := make([]byte, expectedLen)
-	if _, err := io.ReadFull(resp.Body, buf); err != nil {
+	n, err := io.ReadFull(resp.Body, buf)
+	e.hedgeBytes.Add(int64(n))
+	if err != nil {
 		return
 	}
 	var eofProbe [1]byte
@@ -1952,6 +1971,13 @@ func (e *TurboEngine) executeAssignedSegment(slot int, client *http.Client, seg 
 	e.finishSegment(seg, err, 0, 0)
 }
 
+func (e *TurboEngine) noteActiveWorkersLocked() {
+	active := int64(e.activeWorkers + e.activeHedges)
+	if active > e.peakActiveWorkers.Load() {
+		e.peakActiveWorkers.Store(active)
+	}
+}
+
 // claimNextWorkLocked assigns work in strict 4-phase HyperSaturation priority (caller MUST hold e.mu):
 //   Phase 1: Ready pending segment (retry/resumed) whose backoff has elapsed.
 //   Phase 2: Bounded Keep-Alive Frontier Work-Queue (immutable chunks -> 100% HTTP/1.1 Keep-Alive reuse, ZERO socket teardown!).
@@ -1965,9 +1991,10 @@ func (e *TurboEngine) claimNextWorkLocked() (*Segment, bool) {
 	if nowMs < e.rateLimitUntilMs {
 		return nil, false
 	}
-	connBudget := minInt(e.effectiveConns, e.admittedConns)
+	connBudget := minInt(e.connectionBudget, minInt(e.effectiveConns, e.admittedConns))
+	connBudget -= e.activeHedges
 	if connBudget < 1 {
-		connBudget = 1
+		return nil, false
 	}
 
 	// Phase 1: Ready pending segment (e.g., resumed segment or retry whose backoff expired).
@@ -1977,6 +2004,7 @@ func (e *TurboEngine) claimNextWorkLocked() (*Segment, bool) {
 				s.status = "downloading"
 				s.lastDataMs.Store(nowMs)
 				e.activeWorkers++
+				e.noteActiveWorkersLocked()
 				return s, false
 			}
 		}
@@ -2007,6 +2035,7 @@ func (e *TurboEngine) claimNextWorkLocked() (*Segment, bool) {
 		seg.lastDataMs.Store(nowMs)
 		e.segments = append(e.segments, seg)
 		e.activeWorkers++
+		e.noteActiveWorkersLocked()
 		return seg, false
 	}
 
@@ -2080,6 +2109,7 @@ func (e *TurboEngine) claimNextWorkLocked() (*Segment, bool) {
 				newSeg.lastDataMs.Store(nowMs)
 				e.segments = append(e.segments, newSeg)
 				e.activeWorkers++
+				e.noteActiveWorkersLocked()
 				e.stealCount.Add(1)
 				return newSeg, false
 			}
@@ -2087,7 +2117,12 @@ func (e *TurboEngine) claimNextWorkLocked() (*Segment, bool) {
 	}
 
 	// Phase 4: Buffer-Then-CAS Hedged Tail Race for final sub-256KB stragglers (eliminates [57..1] tail drag!).
-	if e.activeHedges < 8 && e.activeWorkers < connBudget {
+	canHedge := e.activeHedges < 8
+	if e.cfg.AutoMax {
+		remaining := e.totalBytes - e.downloadedBytes.Load()
+		canHedge = e.activeHedges == 0 && remaining > 0 && remaining <= minInt64(16*1024*1024, e.totalBytes/10) && !e.limiter.IsLimited()
+	}
+	if canHedge && e.activeWorkers < connBudget {
 		var victim *Segment
 		var worstScore float64 = -1
 		for _, s := range e.segments {
@@ -2117,6 +2152,7 @@ func (e *TurboEngine) claimNextWorkLocked() (*Segment, bool) {
 		if victim != nil {
 			victim.hedged = true
 			e.activeHedges++
+			e.noteActiveWorkersLocked()
 			return victim, true
 		}
 	}
@@ -2173,6 +2209,10 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 	if isRateLimit {
 		e.lastCongestionMs = nowMs
 		floor := minInt(8, e.targetConns)
+		if e.cfg.AutoMax {
+			floor = 1
+			e.connectionReason = "server-cooldown"
+		}
 		if floor < 1 {
 			floor = 1
 		}
@@ -2225,6 +2265,64 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 	e.scheduleWakeAfter(backoff + 5*time.Millisecond)
 }
 
+type autoMaxSample struct {
+	at, bytes, hold int64
+	baseline        float64
+	previous        int
+}
+
+// tuneAutoMaxLocked admits more workers only while useful throughput improves.
+func (e *TurboEngine) tuneAutoMaxLocked(sample *autoMaxSample, now, bytes int64, limited bool) {
+	if now < e.rateLimitUntilMs {
+		*sample = autoMaxSample{}
+		return
+	}
+	cap := minInt(e.targetConns, e.connectionBudget)
+	if limited || !e.acceptRanges || cap < 2 || e.totalBytes-bytes < 2*1024*1024 {
+		return
+	}
+	if sample.at == 0 {
+		sample.at, sample.bytes = now, bytes
+		return
+	}
+	if now-sample.at < 500 {
+		return
+	}
+	rate := float64(bytes-sample.bytes) * 1000 / float64(now-sample.at)
+	sample.at, sample.bytes = now, bytes
+	if e.slowWrites.Swap(0) > 0 {
+		e.effectiveConns = maxInt(1, minInt(cap, e.effectiveConns)*3/4)
+		e.connectionReason = "disk-backpressure"
+		sample.baseline, sample.hold = 0, now+3000
+		return
+	}
+	if rate <= 0 || now < sample.hold {
+		return
+	}
+	if sample.baseline > 0 && rate <= sample.baseline*1.08 {
+		e.effectiveConns = minInt(cap, sample.previous)
+		e.connectionReason = "throughput-plateau"
+		sample.baseline, sample.hold = 0, now+12000
+		return
+	}
+	count := minInt(cap, e.effectiveConns)
+	if count >= cap {
+		sample.baseline = 0
+		e.connectionReason = "connection-cap"
+		if cap < e.targetConns {
+			e.connectionReason = "shared-budget"
+		}
+		return
+	}
+	sample.baseline, sample.previous = rate, count
+	next := count + (count+1)/2
+	if count < 32 {
+		next = count * 2
+	}
+	e.effectiveConns = minInt(cap, next)
+	e.connectionReason = "measuring"
+}
+
 func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 	stopCh := make(chan struct{})
 	checkpointCh := make(chan struct{}, 1)
@@ -2252,6 +2350,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 		lastBytes := e.downloadedBytes.Load()
 		var etaEwma float64
 		tickCount := 0
+		var autoSample autoMaxSample
 
 		for {
 			select {
@@ -2343,16 +2442,17 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 					}
 				}
 				// AIMD recovery (+2 connections every 5s of clean streaming) & wake idle tail racers.
-				if e.effectiveConns < e.targetConns && nowMs >= e.rateLimitUntilMs {
+				if e.cfg.AutoMax {
+					e.tuneAutoMaxLocked(&autoSample, nowMs, curBytes, isLimited)
+				} else if e.effectiveConns < e.targetConns && nowMs >= e.rateLimitUntilMs {
 					if nowMs-e.lastCongestionMs >= 5000 && nowMs-e.lastAimdStepMs >= 5000 {
 						e.lastAimdStepMs = nowMs
 						e.effectiveConns = minInt(e.targetConns, e.effectiveConns+2)
 					}
 				}
 				activeNow := e.activeWorkers + e.activeHedges
-				if int64(activeNow) > e.peakActiveWorkers.Load() {
-					e.peakActiveWorkers.Store(int64(activeNow))
-				}
+				effective := minInt(e.connectionBudget, minInt(e.effectiveConns, e.admittedConns))
+				reason := e.connectionReason
 				// Periodically wake cond so tail-hedge idleMs/ETA thresholds or AIMD increases trigger promptly.
 				if e.activeWorkers < minInt(e.effectiveConns, e.admittedConns) && e.hasUnfinishedWorkLocked() {
 					e.cond.Broadcast()
@@ -2362,23 +2462,26 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 				segs, summarized := e.summarizeSegments(64)
 				elapsed := e.priorElapsedMs + time.Since(e.startTime).Milliseconds()
 				e.emitter.EmitProgress(OutEvent{
-					Type:               "progress",
-					DownloadedBytes:    curBytes,
-					TotalBytes:         e.totalBytes,
-					CurrentSpeedBps:    curSpd,
-					PeakSpeedBps:       e.peakSpeedBps.Load(),
-					EtaSeconds:         etaPtr,
-					ElapsedMs:          elapsed,
-					StealCount:         e.stealCount.Load(),
-					RecycleCount:       e.recycleCount.Load(),
-					ActiveWorkers:      activeNow,
-					PeakActiveWorkers:  int(e.peakActiveWorkers.Load()),
-					ReusedConns:        e.reusedConns.Load(),
-					HedgeWins:          e.hedgeWins.Load(),
-					CdnIPs:             e.dialer.getRecordedIPs(),
-					Protocol:           e.protocol,
-					Segments:           segs,
-					SegmentsSummarized: summarized,
+					Type:                 "progress",
+					DownloadedBytes:      curBytes,
+					TotalBytes:           e.totalBytes,
+					CurrentSpeedBps:      curSpd,
+					PeakSpeedBps:         e.peakSpeedBps.Load(),
+					EtaSeconds:           etaPtr,
+					ElapsedMs:            elapsed,
+					StealCount:           e.stealCount.Load(),
+					RecycleCount:         e.recycleCount.Load(),
+					ActiveWorkers:        activeNow,
+					EffectiveConnections: effective,
+					ConnectionReason:     reason,
+					PeakActiveWorkers:    int(e.peakActiveWorkers.Load()),
+					ReusedConns:          e.reusedConns.Load(),
+					HedgeWins:            e.hedgeWins.Load(),
+					HedgeBytes:           e.hedgeBytes.Load(),
+					CdnIPs:               e.dialer.getRecordedIPs(),
+					Protocol:             e.protocol,
+					Segments:             segs,
+					SegmentsSummarized:   summarized,
 				})
 
 				// Trigger async non-blocking durable journal checkpoint every 4s (16 ticks) so f.Sync never stalls the watchdog.
@@ -2596,6 +2699,17 @@ func (e *TurboEngine) Run() int {
 		CdnIPs:          e.dialer.getRecordedIPs(),
 	})
 
+	if e.cfg.AutoMax {
+		e.mu.Lock()
+		e.admittedConns = e.targetConns
+		e.effectiveConns = minInt(e.targetConns, 4)
+		e.connectionReason = "measuring"
+		if !e.acceptRanges {
+			e.effectiveConns = 1
+			e.connectionReason = "single-stream"
+		}
+		e.mu.Unlock()
+	}
 	stopTelemetry := e.startTelemetryAndWatchdog()
 
 	// Paced Wave Admission: Hyper-Turbo ramps +16/50ms; Extreme Full-Max already admitted 100% above.
@@ -2641,6 +2755,7 @@ func (e *TurboEngine) Run() int {
 		seg0 := e.segments[0]
 		seg0.status = "downloading"
 		e.activeWorkers++
+		e.noteActiveWorkersLocked()
 		e.mu.Unlock()
 		e.wg.Add(1)
 		go e.runWorkerLoop(0, seg0, resp0, wireEnd0, cancel0)
@@ -2814,6 +2929,7 @@ func (e *TurboEngine) Run() int {
 		RecycleCount:       e.recycleCount.Load(),
 		ReusedConns:        e.reusedConns.Load(),
 		HedgeWins:          e.hedgeWins.Load(),
+		HedgeBytes:         e.hedgeBytes.Load(),
 		ActiveWorkers:      int(e.peakActiveWorkers.Load()),
 		PeakActiveWorkers:  int(e.peakActiveWorkers.Load()),
 		CdnIPs:             e.dialer.getRecordedIPs(),
@@ -2897,6 +3013,13 @@ func main() {
 					switch strings.ToLower(cmd.Cmd) {
 					case "limit":
 						eng.limiter.SetLimit(cmd.Bps)
+					case "connections":
+						if cmd.Bps >= 1 && cmd.Bps <= int64(eng.cfg.MaxConnections) {
+							eng.mu.Lock()
+							eng.connectionBudget = int(cmd.Bps)
+							eng.cond.Broadcast()
+							eng.mu.Unlock()
+						}
 					case "pause":
 						eng.mu.Lock()
 						eng.pausedRequested = true
@@ -2929,4 +3052,5 @@ func main() {
 	emitter.Close()
 	os.Exit(exitCode)
 }
+
 // [/VERIFIED-GOLDEN]

@@ -32,6 +32,29 @@ const AUTH_TOKEN = (process.env.DUYTAI_API_TOKEN && process.env.DUYTAI_API_TOKEN
 const TRUSTED_CHROME_EXT_ORIGIN = 'chrome-extension://knpgakkbngbpcijjehpjflnflccdlaon';
 
 const jobs = new Map();
+
+function distributeConnectionBudgets() {
+  const origins = new Map();
+  for (const job of jobs.values()) {
+    if (!['probing', 'resolving', 'downloading'].includes(job.status)) continue;
+    const origin = safeUrlOrigin(job.finalUrl || job.url);
+    if (!origin) continue;
+    let group = origins.get(origin);
+    if (!group) {
+      group = { automatic: [], manual: 0 };
+      origins.set(origin, group);
+    }
+    if (job.autoMax) group.automatic.push(job);
+    else group.manual += job.maxConnections;
+  }
+  for (const { automatic, manual } of origins.values()) {
+    if (!automatic.length) continue;
+    const share = Math.max(1, Math.floor((128 - manual) / automatic.length));
+    for (const job of automatic) job.setConnectionBudget(share);
+  }
+}
+
+setInterval(distributeConnectionBudgets, 1000).unref();
 const sseClients = new Set();
 const interceptQueue = [];
 const recentInterceptedUrls = new Map();
@@ -132,6 +155,7 @@ function createAndRegisterJob(opts, startImmediately = true) {
     saveDir,
     fileName,
     maxConnections: opts.maxConnections || 128,
+    connectionMode: opts.connectionMode || (opts.maxConnections == null ? 'auto' : 'manual'),
     headers: safeHeaders,
     headersOrigin: safeUrlOrigin(targetUrl),
     videoQuality: opts.videoQuality || 'best',
@@ -357,6 +381,7 @@ async function loadHistory() {
             saveDir: item.saveDir || DEFAULT_SAVE_DIR,
             fileName: sanitizeOptionalFileName(item.fileName),
             maxConnections: item.maxConnections || 128,
+            connectionMode: item.connectionMode,
             headers: item.headers || {},
             videoQuality: item.videoQuality || 'best'
           });
@@ -1417,7 +1442,15 @@ const server = http.createServer(async (req, res) => {
           targetUrl = await resolveFreshUrlForJob(job);
           if (!targetUrl) throw new Error('Không thể tự động giải quyết URL mới, vui lòng cung cấp body.url');
         }
-        const result = await idmFeatures.refreshJobUrl(job, targetUrl, { force: Boolean(body.force), resume: true });
+        let refreshHeaders;
+        if (body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) {
+          if (!job.linkExpired || !['paused', 'error'].includes(job.status)) {
+            throw new Error('Chỉ nhận lại phiên trình duyệt cho lượt tải đang chờ link mới');
+          }
+          await idmFeatures.assertSafeRemoteUrl(targetUrl);
+          refreshHeaders = stripCrossOriginSensitiveHeaders(body.headers, body.headersOrigin, targetUrl);
+        }
+        const result = await idmFeatures.refreshJobUrl(job, targetUrl, { force: Boolean(body.force), resume: true, refreshHeaders });
         return sendJson(res, 200, { ok: true, autoResolved: !body.url, ...result, job: job.toJSON() }, req);
       } catch (e) {
         return sendJson(res, 400, { error: e.message }, req);

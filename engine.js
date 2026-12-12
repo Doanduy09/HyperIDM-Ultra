@@ -600,7 +600,11 @@ class DownloadJob extends EventEmitter {
     this._runEpoch = 0;
     this._hlsAbortController = null;
     this.lastTryTime = options.lastTryTime || '';
-    this.maxConnections = Math.min(Math.max(parseInt(options.maxConnections || 128, 10), 1), 128);
+    this.autoMax = options.connectionMode === 'auto' || options.maxConnections == null;
+    this.maxConnections = Math.min(Math.max(parseInt(options.maxConnections, 10) || 128, 1), 128);
+    this.connectionBudget = this.maxConnections;
+    this.engineUsed = null;
+    this.connectionReason = this.autoMax ? 'measuring' : 'manual';
     this.effectiveMaxConnections = this.maxConnections;
     this._targetMaxConnections = this.maxConnections;
     this._rateLimitUntil = 0;
@@ -609,6 +613,7 @@ class DownloadJob extends EventEmitter {
     this._ipStats = new Map();
     this._completedSinceDecrease = 0;
     this.hedgeWins = 0;
+    this.hedgeBytes = 0;
     this.headers = { ...(options.headers || {}) };
     this._headersOrigin = safeUrlOrigin(options.headersOrigin || options.url);
     this.videoQuality = normalizeVideoQuality(options.videoQuality); // best | 12k | 8k | 4k | 2k | 1080p | 720p | 480p | 360p | audio
@@ -723,7 +728,10 @@ class DownloadJob extends EventEmitter {
       downloadedBytes: this.downloadedBytes,
       progress,
       maxConnections: this.maxConnections,
-      effectiveMaxConnections: this.effectiveMaxConnections || this.maxConnections,
+      connectionMode: this.autoMax ? 'auto' : 'manual',
+      engineUsed: this.engineUsed,
+      connectionReason: this.connectionReason,
+      effectiveMaxConnections: Math.min(this.effectiveMaxConnections || this.maxConnections, this.connectionBudget, this._admittedConnections || this.maxConnections),
       admittedConnections: this._admittedConnections || this.maxConnections,
       videoQuality: this.videoQuality,
       acceptRanges: this.acceptRanges,
@@ -746,6 +754,7 @@ class DownloadJob extends EventEmitter {
       peakActiveWorkers: this.peakActiveWorkers || liveWorkers,
       reusedConns: this._reusedConns || 0,
       hedgeWins: this.hedgeWins || 0,
+      hedgeBytes: this.hedgeBytes || 0,
       speedHistory: this.speedHistory.slice(-40),
       segmentsSummarized,
       segments: displaySegs.map(s => ({
@@ -888,9 +897,11 @@ class DownloadJob extends EventEmitter {
       this.emit('update', this.toJSON());
 
       // Fast Path (Option 2): Delegate direct HTTP/HTTPS downloads to Native Go Data-Plane (HTTP/2 + zero-tax Conn #1)
+      this.engineUsed = 'js';
       if (!this._isHlsManifestUrl(this.finalUrl || this.url) && findNativeTurboBinary()) {
         const handledByNative = await this._executeNativeTurboPipeline(epoch);
         if (handledByNative || epoch !== this._runEpoch) return;
+        this.engineUsed = 'js';
       }
 
       const hasExistingJournal = Boolean(
@@ -1045,6 +1056,21 @@ class DownloadJob extends EventEmitter {
     }
   }
 
+  setConnectionBudget(value) {
+    const cap = Math.max(1, Math.min(this.maxConnections, Math.floor(value) || this.maxConnections));
+    if (cap === this.connectionBudget) return;
+    this.connectionBudget = cap;
+    this._autoSample = null;
+    const proc = this._nativeTurboProc;
+    if (proc?.stdin?.writable && !proc.stdin.destroyed) {
+      try {
+        proc.stdin.write(`${JSON.stringify({ cmd: 'connections', bps: cap })}\n`);
+      } catch {}
+    } else if (this.engineUsed === 'js') {
+      this._scheduleWorkers();
+    }
+  }
+
   async _stopNativeTurbo(cmd = 'pause') {
     const proc = this._nativeTurboProc;
     const doneP = this._nativeTurboDonePromise;
@@ -1109,6 +1135,8 @@ class DownloadJob extends EventEmitter {
       fileName: this.fileName || '',
       stateFilePath: this.stateFilePath || '',
       maxConnections: this.maxConnections,
+      autoMax: this.autoMax,
+      connectionBudget: this.connectionBudget,
       maxBytesLimit: this.maxBytesLimit || 0,
       headers: stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, targetUrl),
       headersOrigin: this._headersOrigin || safeUrlOrigin(targetUrl),
@@ -1175,6 +1203,7 @@ class DownloadJob extends EventEmitter {
           return;
         }
         if (ev.type === 'meta') {
+          this.engineUsed = 'go';
           receivedMeta = true;
           // Always record Go-created filePath even if cancel() invalidated epoch mid-flight so cancel can clean it up.
           if (ev.filePath && !this.filePath) {
@@ -1230,11 +1259,14 @@ class DownloadJob extends EventEmitter {
             this._nativeActiveWorkers = ev.activeWorkers;
             this._noteActiveWorkers(ev.activeWorkers);
           }
+          if (typeof ev.effectiveConnections === 'number') this.effectiveMaxConnections = ev.effectiveConnections;
+          if (typeof ev.connectionReason === 'string') this.connectionReason = ev.connectionReason;
           if (typeof ev.peakActiveWorkers === 'number') {
             this.peakActiveWorkers = Math.max(this.peakActiveWorkers || 0, ev.peakActiveWorkers);
           }
           if (typeof ev.reusedConns === 'number') this._reusedConns = ev.reusedConns;
           if (typeof ev.hedgeWins === 'number') this.hedgeWins = ev.hedgeWins;
+          if (typeof ev.hedgeBytes === 'number') this.hedgeBytes = ev.hedgeBytes;
           if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
           if (Array.isArray(ev.segments)) this.segments = ev.segments;
           this.speedHistory.push({ t: Date.now(), speedBps: this.currentSpeedBps });
@@ -1352,6 +1384,7 @@ class DownloadJob extends EventEmitter {
           if (typeof ev.recycleCount === 'number') this.recycleCount = ev.recycleCount;
           if (typeof ev.reusedConns === 'number') this._reusedConns = ev.reusedConns;
           if (typeof ev.hedgeWins === 'number') this.hedgeWins = ev.hedgeWins;
+          if (typeof ev.hedgeBytes === 'number') this.hedgeBytes = ev.hedgeBytes;
           this._nativeActiveWorkers = 0;
           if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
           if (Array.isArray(ev.segments) && ev.segments.length > 0) this.segments = ev.segments;
@@ -1363,6 +1396,7 @@ class DownloadJob extends EventEmitter {
           this._activeHedges = 0;
           this.etaSeconds = 0;
           this._releaseReservedPath();
+          this.engineUsed = 'go';
           this.status = 'completed';
           this.emit('update', this.toJSON());
           this.emit('completed', this.toJSON());
@@ -2268,6 +2302,7 @@ class DownloadJob extends EventEmitter {
     this.stealCount = 0;
     this.recycleCount = 0;
     this.hedgeWins = 0;
+    this.hedgeBytes = 0;
     this.segments = [];
     this._journalLoaded = false;
     this._headersOrigin = safeUrlOrigin(this.url);
@@ -2945,6 +2980,13 @@ class DownloadJob extends EventEmitter {
       this._waveTimer = null;
     }
     const targetCap = this._targetMaxConnections || this.maxConnections;
+    if (this.autoMax) {
+      this._admittedConnections = targetCap;
+      this.effectiveMaxConnections = Math.min(targetCap, 4);
+      this.connectionReason = this.acceptRanges ? 'measuring' : 'single-stream';
+      this._autoSample = null;
+      return;
+    }
     // Extreme Full-Max: admit ALL sockets immediately so peakActiveWorkers == maxConnections
     if (!this.acceptRanges || targetCap <= 16 || this._isExtremeFullMax()) {
       this._admittedConnections = targetCap;
@@ -2983,7 +3025,7 @@ class DownloadJob extends EventEmitter {
     }
 
     const rawLimit = this.effectiveMaxConnections || this.maxConnections;
-    const connLimit = Math.max(1, Math.min(rawLimit, this._admittedConnections || rawLimit));
+    const connLimit = Math.max(1, Math.min(rawLimit, this.connectionBudget, this._admittedConnections || rawLimit));
     let spawnedThisWave = 0;
     const waveBatch = this._isExtremeFullMax() ? 128 : 32;
     let hasMorePending = false;
@@ -3558,6 +3600,7 @@ class DownloadJob extends EventEmitter {
       }
 
       const onFirstHedgeData = (chunk) => {
+        this.hedgeBytes += chunk.length;
         if (claimed) return;
         if (this.status !== 'downloading' || seg.status !== 'downloading') {
           return stopHedge(res);
@@ -3626,7 +3669,7 @@ class DownloadJob extends EventEmitter {
       this._compactCompletedSegments();
       // AIMD Slow-Start Recovery: khôi phục dần số luồng khi kết nối ổn định trở lại
       const targetCap = this._targetMaxConnections || this.maxConnections;
-      if (this.effectiveMaxConnections < targetCap) {
+      if (!this.autoMax && this.effectiveMaxConnections < targetCap) {
         this._completedSinceDecrease++;
         if (this._completedSinceDecrease >= 4) {
           this._completedSinceDecrease = 0;
@@ -3679,7 +3722,11 @@ class DownloadJob extends EventEmitter {
       this._completedSinceDecrease = 0;
       this._lastCongestionAt = Date.now();
       const targetCap = this._targetMaxConnections || this.maxConnections;
-      this.effectiveMaxConnections = Math.max(Math.min(8, targetCap), Math.floor((this.effectiveMaxConnections || targetCap) / 2));
+      this.effectiveMaxConnections = Math.max(this.autoMax ? 1 : Math.min(8, targetCap), Math.floor((this.effectiveMaxConnections || targetCap) / 2));
+      if (this.autoMax) {
+        this._autoSample = null;
+        this.connectionReason = 'server-cooldown';
+      }
       const cooldown = (err && err.retryAfterMs) || Math.min(5000, 1000 * Math.min(seg.retries, 5));
       this._rateLimitUntil = Math.max(this._rateLimitUntil, Date.now() + cooldown);
     }
@@ -3709,6 +3756,47 @@ class DownloadJob extends EventEmitter {
     }, backoffMs);
     retryTimer.unref?.();
     this._retryTimers.add(retryTimer);
+  }
+
+  _tuneAutoMax(now) {
+    if (!this.acceptRanges || this._nativeLimitBps > 0) return;
+    const remaining = this.totalBytes - this.downloadedBytes;
+    const cap = Math.min(this._targetMaxConnections, this.connectionBudget);
+    if (remaining < 2 * 1024 * 1024 || cap < 2) return;
+    if (!this._autoSample) {
+      this._autoSample = { at: now, bytes: this.downloadedBytes, baseline: 0, previous: 0, hold: 0 };
+      return;
+    }
+    const sample = this._autoSample;
+    if (now - sample.at < 500) return;
+    const rate = (this.downloadedBytes - sample.bytes) * 1000 / (now - sample.at);
+    sample.at = now;
+    sample.bytes = this.downloadedBytes;
+    if (this._ewmaWriteMs > 75) {
+      this.effectiveMaxConnections = Math.max(1, Math.floor(Math.min(cap, this.effectiveMaxConnections) * 0.75));
+      this.connectionReason = 'disk-backpressure';
+      sample.baseline = 0;
+      sample.hold = now + 3000;
+      return;
+    }
+    if (rate <= 0 || now < sample.hold) return;
+    if (sample.baseline > 0 && rate <= sample.baseline * 1.08) {
+      this.effectiveMaxConnections = Math.min(cap, sample.previous);
+      this.connectionReason = 'throughput-plateau';
+      sample.baseline = 0;
+      sample.hold = now + 12000;
+      return;
+    }
+    const count = Math.min(cap, this.effectiveMaxConnections);
+    if (count >= cap) {
+      sample.baseline = 0;
+      this.connectionReason = cap < this._targetMaxConnections ? 'shared-budget' : 'connection-cap';
+      return;
+    }
+    sample.baseline = rate;
+    sample.previous = count;
+    this.effectiveMaxConnections = Math.min(cap, count < 32 ? count * 2 : count + Math.ceil(count / 2));
+    this.connectionReason = 'measuring';
   }
 
   _startTelemetryLoop() {
@@ -3775,7 +3863,9 @@ class DownloadJob extends EventEmitter {
 
       // Time-based AIMD slow-start recovery: recover +2 connections every 5s of clean streaming
       const targetCap = this._targetMaxConnections || this.maxConnections;
-      if (this.effectiveMaxConnections < targetCap && now >= (this._rateLimitUntil || 0)) {
+      if (this.autoMax && now >= (this._rateLimitUntil || 0)) {
+        this._tuneAutoMax(now);
+      } else if (!this.autoMax && this.effectiveMaxConnections < targetCap && now >= (this._rateLimitUntil || 0)) {
         if (now - (this._lastCongestionAt || 0) >= 5000 && now - (this._lastAimdStepAt || 0) >= 5000) {
           this._lastAimdStepAt = now;
           this.effectiveMaxConnections = Math.min(targetCap, this.effectiveMaxConnections + 2);
@@ -3841,8 +3931,12 @@ class DownloadJob extends EventEmitter {
         const hedgeTrigger = (idleMs > 900 && rem > 64 * 1024) ||
           (inTailZone && rem > 64 * 1024 && avgSegSpeed > 0 && seg.speedBps < Math.max(64 * 1024, avgSegSpeed * 0.35));
 
-        if (this.acceptRanges && !seg._hedging && hedgeTrigger &&
-            this._activeHedges < maxHedgesAllowed && (this.activeWorkers.size < connLimit || this.cdnIps.length > 1 || inTailZone)) {
+        const canHedge = this.autoMax
+          ? inFinalTail && this._activeHedges === 0 && !this._nativeLimitBps &&
+            this.activeWorkers.size < Math.min(connLimit, this.connectionBudget)
+          : this._activeHedges < maxHedgesAllowed &&
+            (this.activeWorkers.size < connLimit || this.cdnIps.length > 1 || inTailZone);
+        if (this.acceptRanges && !seg._hedging && hedgeTrigger && canHedge) {
           this._spawnHedgedRace(seg);
         }
 

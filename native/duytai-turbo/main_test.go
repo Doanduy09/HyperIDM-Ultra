@@ -350,3 +350,22 @@ func TestTurboRedirectFilenameAndMimeFallback(t *testing.T) {
 	}
 }
 // [/VERIFIED-GOLDEN]
+
+func TestAutoMaxRejectsUnproductiveConnectionIncrease(t *testing.T) {
+	e := TurboEngine{acceptRanges: true, totalBytes: 64 * 1024 * 1024, targetConns: 128, connectionBudget: 128, effectiveConns: 4}
+	sample := autoMaxSample{}
+	e.tuneAutoMaxLocked(&sample, 1000, 0, false)
+	e.tuneAutoMaxLocked(&sample, 2000, 1024*1024, false)
+	if e.effectiveConns != 8 {
+		t.Fatalf("expected probe from 4 to 8, got %d", e.effectiveConns)
+	}
+	e.tuneAutoMaxLocked(&sample, 3000, 2*1024*1024, false)
+	if e.effectiveConns != 4 || e.connectionReason != "throughput-plateau" {
+		t.Fatalf("expected plateau rollback, got %d (%s)", e.effectiveConns, e.connectionReason)
+	}
+	e.rateLimitUntilMs = 10000
+	e.tuneAutoMaxLocked(&sample, 4000, 3*1024*1024, false)
+	if sample.at != 0 || e.effectiveConns != 4 {
+		t.Fatal("controller must not open connections during a Retry-After cooldown")
+	}
+}

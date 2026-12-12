@@ -1385,7 +1385,8 @@
       <option value="16">16 Luồng</option>
       <option value="32">32 Luồng (IDM Max)</option>
       <option value="64">64 Luồng (Hyper-Turbo)</option>
-      <option value="128" selected>128 Luồng (Extreme)</option>
+      <option value="auto" selected>Auto Max</option>
+      <option value="128">128 Luồng (Extreme)</option>
     </select>
     <button class="btn-quick-dl" onclick="startQuickBarDownload()">⚡ Bắt Đầu Tải</button>
     <input id="searchGridInput" class="search-input" type="text" placeholder="🔍 Tìm tên tệp..." oninput="renderGrid()" />
@@ -1592,7 +1593,8 @@
               <option value="16">16 Luồng</option>
               <option value="32">32 Luồng (Chuẩn IDM)</option>
               <option value="64">64 Luồng (Hyper-Turbo)</option>
-              <option value="128" selected>128 Luồng (Extreme)</option>
+              <option value="auto" selected>Auto Max</option>
+              <option value="128">128 Luồng (Extreme)</option>
             </select>
           </div>
           <div class="form-row">
@@ -1636,7 +1638,8 @@
         <div class="form-row">
           <label>Số luồng mỗi tệp:</label>
           <select id="batchConnSelect">
-            <option value="128" selected>128 Luồng</option>
+            <option value="auto" selected>Auto Max</option>
+            <option value="128">128 Luồng</option>
             <option value="64">64 Luồng</option>
             <option value="32">32 Luồng</option>
           </select>
@@ -1665,7 +1668,8 @@
           <select id="optDefaultConns">
             <option value="32">32 Luồng (Max IDM 6.43)</option>
             <option value="64">64 Luồng (Hyper-Turbo)</option>
-            <option value="128" selected>128 Luồng (Extreme Multi-Gigabit — mặc định)</option>
+            <option value="auto" selected>Auto Max (mặc định)</option>
+            <option value="128">128 Luồng (Extreme Multi-Gigabit)</option>
           </select>
         </div>
         <div class="form-row">
@@ -2433,8 +2437,16 @@
       document.getElementById('dlgEta').textContent = formatEta(job.etaSeconds, job.status);
 
       const segs = job.segments || [];
+      const connectionReasons = {
+        measuring: 'Đang đo để chọn số luồng', 'throughput-plateau': 'Tăng luồng không tăng tốc',
+        'disk-backpressure': 'Ổ đĩa đang ghi chậm', 'server-cooldown': 'Chờ máy chủ',
+        'shared-budget': 'Chia kết nối cho các tệp cùng máy chủ', 'connection-cap': 'Đã đạt trần luồng',
+      };
+      const engineName = job.engineUsed === 'go' ? 'Go Turbo' : job.engineUsed === 'js' ? 'JavaScript' : '';
+      const connInfo = `${job.activeWorkers || 0}/${job.effectiveMaxConnections || 1} luồng`;
+      const reason = job.status === 'downloading' ? connectionReasons[job.connectionReason] : '';
       document.getElementById('dlgResumeCap').textContent = job.acceptRanges !== false
-        ? `Có — ${segs.length || job.maxConnections || 64} Luồng Sparse In-Place (0ms Rebuild)`
+        ? ['Hỗ trợ tải tiếp', engineName, job.connectionMode === 'auto' ? 'Auto Max' : '', connInfo, reason].filter(Boolean).join(' · ')
         : 'Luồng đơn (Server không hỗ trợ Range)';
 
       document.getElementById('dlgProgFill').style.width = `${Math.max(0, Math.min(100, Number(job.progress || 0)))}%`;
@@ -2652,11 +2664,16 @@
         openAddUrlModal();
         return;
       }
-      const maxConnections = parseInt(document.getElementById('quickConnSelect').value, 10) || 128;
+      const connection = selectedConnection('quickConnSelect');
       const qualityEl = document.getElementById('quickQualitySelect');
       const videoQuality = qualityEl ? qualityEl.value : 'best';
       input.value = '';
-      await createJob({ url, maxConnections, videoQuality });
+      await createJob({ url, ...connection, videoQuality });
+    }
+
+    function selectedConnection(id) {
+      const option = document.getElementById(id).value;
+      return option === 'auto' ? { connectionMode: 'auto' } : { maxConnections: Number(option) };
     }
 
     async function quickDownload(url, fileName, maxConnections = 128) {
@@ -2951,7 +2968,7 @@
         return;
       }
       const fileName = document.getElementById('modalFileNameInput').value.trim();
-      const maxConnections = parseInt(document.getElementById('modalConnSelect').value, 10) || 128;
+      const connection = selectedConnection('modalConnSelect');
       const qualityEl = document.getElementById('modalVideoQualitySelect');
       const videoQuality = qualityEl ? qualityEl.value : 'best';
       const rawSaveDir = document.getElementById('modalSaveDirInput').value.trim();
@@ -2980,7 +2997,7 @@
       const hintEl = document.getElementById('modalProbeHint');
       if (hintEl) hintEl.textContent = '';
       closeModal('addUrlModalBackdrop');
-      const jobPayload = { url, fileName, maxConnections, videoQuality, headers, expectedHash, autoCategory: !saveDir };
+      const jobPayload = { url, fileName, ...connection, videoQuality, headers, expectedHash, autoCategory: !saveDir };
       if (saveDir) jobPayload.saveDir = saveDir;
       if (headersOrigin) jobPayload.headersOrigin = headersOrigin;
       await createJob(jobPayload);
@@ -2993,11 +3010,11 @@
     async function submitBatchModal() {
       const text = document.getElementById('batchUrlsInput').value.trim();
       if (!text) return;
-      const maxConnections = parseInt(document.getElementById('batchConnSelect').value, 10) || 128;
+      const connection = selectedConnection('batchConnSelect');
       await apiFetch('/api/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, maxConnections })
+        body: JSON.stringify({ text, ...connection })
       });
       document.getElementById('batchUrlsInput').value = '';
       closeModal('batchModalBackdrop');
@@ -3013,6 +3030,7 @@
       const defConns = document.getElementById('optDefaultConns').value;
       document.getElementById('quickConnSelect').value = defConns;
       document.getElementById('modalConnSelect').value = defConns;
+      document.getElementById('batchConnSelect').value = defConns;
 
       const limitKB = parseInt(document.getElementById('optGlobalLimitKB').value || '0', 10);
       await apiFetch('/api/limit', {
@@ -3092,7 +3110,7 @@
         const res = await apiFetch('/api/batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: urls.join('\n'), maxConnections: 128 })
+          body: JSON.stringify({ text: urls.join('\n'), connectionMode: 'auto' })
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.error) {

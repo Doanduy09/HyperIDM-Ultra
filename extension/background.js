@@ -6,6 +6,7 @@ const EXT_RE = /\.(3gp|7z|aac|ace|aif|aiff|apk|apks|xapk|aab|ipa|arj|asf|avi|bin
 const LOOPBACK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
 const MENU_ID = 'duytai-download';
 const MENU_GRABBER_ID = 'duytai-grabber';
+const MENU_REFRESH_ID = 'duytai-refresh-expired';
 const POLL_ALARM_NAME = 'duytai-poll-jobs';
 const ACTIVE_STATUSES = new Set(['downloading', 'resolving', 'probing', 'muxing']);
 const safeErr = () => { const _ = chrome.runtime.lastError; };
@@ -138,7 +139,7 @@ async function sendToDuytai(url, { referrer, fileName, source = 'Browser Extensi
   const endpoint = direct ? API_JOBS : API_INTERCEPT;
   let headersOrigin = '';
   try { headersOrigin = new URL(url).origin; } catch (_) {}
-  const body = { url, maxConnections: 128, headers, headersOrigin, source };
+  const body = { url, connectionMode: 'auto', headers, headersOrigin, source };
   if (fileName && !isGenericName(fileName)) body.fileName = fileName;
   if (videoQuality) body.videoQuality = videoQuality;
 
@@ -310,7 +311,7 @@ chrome.runtime.onInstalled.addListener(() => {
     safeErr();
     chrome.contextMenus.create({
       id: MENU_ID,
-      title: '⚡ Tải xuống bằng Duytai (64/128 Luồng)',
+      title: 'Tải xuống bằng Duytai (Auto Max)',
       contexts: ['link', 'video', 'audio', 'image', 'page']
     }, safeErr);
     chrome.contextMenus.create({
@@ -318,8 +319,39 @@ chrome.runtime.onInstalled.addListener(() => {
       title: '🕷️ Tải tất cả liên kết trên trang với Duytai',
       contexts: ['page']
     }, safeErr);
+    chrome.contextMenus.create({
+      id: MENU_REFRESH_ID,
+      title: 'Dùng link này để tải tiếp trong Duytai',
+      contexts: ['link']
+    }, safeErr);
   });
 });
+
+async function refreshExpiredFromBrowser(url, tab) {
+  const token = await getApiToken(false, { allowWake: false });
+  const listing = await fetchWithTimeout(API_JOBS, { headers: authHeaders(token) });
+  if (!listing.ok) throw new Error('Không đọc được lượt tải đang chờ link');
+  const { jobs } = await listing.json();
+  const fresh = new URL(url);
+  const matches = (jobs || []).filter((job) => {
+    if (!job.idm?.linkExpired || !['paused', 'error'].includes(job.status)) return false;
+    try {
+      const previous = new URL(job.finalUrl || job.url);
+      return previous.origin === fresh.origin && previous.pathname === fresh.pathname;
+    } catch { return false; }
+  });
+  if (matches.length !== 1) throw new Error('Mở ứng dụng và chọn đúng lượt tải cần cập nhật link');
+  const headers = await buildHeaders(url, tab?.url, tab?.cookieStoreId);
+  const endpoint = `${API_JOBS}/${encodeURIComponent(matches[0].id)}/refresh-url`;
+  const res = await fetchWithTimeout(endpoint, {
+    method: 'POST',
+    headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ url, headers, headersOrigin: fresh.origin })
+  }, 15000);
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Không thể xác minh link mới');
+  scheduleFastPoll(2500);
+  notify('Duytai', 'Đã xác minh link mới và tiếp tục tải');
+}
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const cookieStoreId = tab && tab.cookieStoreId;
@@ -328,6 +360,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     if (url && isValidExternalHttpUrl(url)) {
       handoff(url, { referrer: tab && tab.url, cookieStoreId, source: 'Menu chuột phải Trình duyệt' });
     }
+  } else if (info.menuItemId === MENU_REFRESH_ID && isValidExternalHttpUrl(info.linkUrl || '')) {
+    await refreshExpiredFromBrowser(info.linkUrl, tab).catch((err) => notify('Duytai', err.message));
   } else if (info.menuItemId === MENU_GRABBER_ID && tab && tab.url) {
     await getApiToken(false, { allowWake: true }).catch(() => '');
     chrome.tabs.create({ url: `${API_BASE}/?grab=${encodeURIComponent(tab.url)}` }, safeErr);

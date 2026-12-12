@@ -1301,3 +1301,38 @@ test('v7.9.4 Extreme SmartCap: soft-cap mid files; Full-Max 128 only on >=16MB',
   soft._initializeSegments();
   assert.equal(soft._targetMaxConnections, 32);
 });
+
+test('Auto Max raises measured throughput, backs off on a plateau and preserves the manual mode', () => {
+  const job = new DownloadJob({ url: 'http://127.0.0.1/auto.bin', connectionMode: 'auto', maxConnections: 128 });
+  job.acceptRanges = true;
+  job.totalBytes = 64 * 1024 * 1024;
+  job._initializeSegments();
+  job._startPacedWaveAdmission();
+  assert.equal(job.effectiveMaxConnections, 4);
+  job._tuneAutoMax(1000);
+  job.downloadedBytes += 1024 * 1024;
+  job._tuneAutoMax(2000);
+  assert.equal(job.effectiveMaxConnections, 8);
+  job.downloadedBytes += 1024 * 1024;
+  job._tuneAutoMax(3000);
+  assert.equal(job.effectiveMaxConnections, 4);
+  assert.equal(job.connectionReason, 'throughput-plateau');
+  job.setConnectionBudget(2);
+  assert.equal(job.connectionBudget, 2);
+});
+
+test('Refreshing a partial download requires proof of the original representation', async () => {
+  const job = new DownloadJob({ url: 'https://example.com/file.bin?old=1', saveDir: os.tmpdir() });
+  job.finalUrl = job.url;
+  job.etag = '"original"';
+  job.totalBytes = 4096;
+  job.downloadedBytes = 2048;
+  job._saveStateJournal = async () => {};
+  job._probeUrl = async (url) => ({ finalUrl: url, etag: null, totalBytes: 4096, acceptRanges: true });
+  await assert.rejects(idmFeatures.refreshJobUrl(job, 'https://example.com/file.bin?new=1'), /Chưa xác minh/);
+  assert.equal(job.downloadedBytes, 2048);
+  job._probeUrl = async (url) => ({ finalUrl: url, etag: '"original"', totalBytes: 4096, acceptRanges: true });
+  await idmFeatures.refreshJobUrl(job, 'https://example.com/file.bin?new=1');
+  assert.equal(job.finalUrl, 'https://example.com/file.bin?new=1');
+  assert.equal(job.downloadedBytes, 2048);
+});

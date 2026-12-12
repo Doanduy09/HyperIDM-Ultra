@@ -21,7 +21,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 | **Ngôn Ngữ & UI Host** | C# WinForms Native UI (`HyperIDM.cs`) + Web Dashboard | Swift Cocoa AppKit + `WKWebView` (`DuytaiMac.swift`) | Kotlin Native UI + Foreground Service (`dataSync`) |
 | **Kiến Trúc CPU** | x64 (64-bit Native) | Universal Binary (`arm64` Apple Silicon M1–M4 + `x86_64` Intel) | `arm64-v8a` / `armeabi-v7a` / `x86_64` |
 | **Hệ Điều Hành Tối Thiểu** | Windows 10 / 11 (64-bit) | macOS 11.0 Big Sur trở lên | Android 8.0 (`API 26`) – Android 15 (`API 35`) |
-| **Động Cơ Tải Đa Luồng** | Node.js Core + Go Turbo — **mặc định 128** (tuỳ chọn 64/32) | Node.js Core + Go Turbo — **mặc định 128** (tuỳ chọn 64/32) | Kotlin Coroutines + `FileChannel` — **mặc định 128** (tuỳ chọn 64/32) |
+| **Động Cơ Tải Đa Luồng** | Node.js Core + Go Turbo — **mặc định Auto Max** (tuỳ chọn 32/64/128) | Node.js Core + Go Turbo — **mặc định Auto Max** (tuỳ chọn 32/64/128) | Kotlin Coroutines + `FileChannel` — **mặc định 128** (tuỳ chọn 64/32) |
 | **Cơ Chế Ghi Đĩa** | Sparse In-Place + Zero-Copy `writev` (`committed` offset) | Preallocated In-Place + Zero-Copy `writev` (`committed` offset) | `RandomAccessFile.setLength()` + Seekable `FileChannel` |
 | **Bộ Đệm Coalescing** | Tự động **512 KB → 1 MB → 2 MB** theo tốc độ / độ trễ ghi | Tự động **512 KB → 1 MB → 2 MB** theo tốc độ / độ trễ ghi | Read buffer `128 KB` + tối đa **3 job tải song song** (`Semaphore(3)`) |
 | **Lưu Trữ & Phân Loại** | `%USERPROFILE%\Downloads\Duytai\<Category>` | `~/Downloads/Duytai/<Category>` | `MediaStore.Downloads` (`Download/Duytai/<Category>`) |
@@ -34,7 +34,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 
 1. **Wave-0 Parallel Segment & Dynamic Work-Stealing**:
    - Chia tệp thành tối đa **64 hoặc 128 phân đoạn** ngay sau bước `HEAD` / `Range: bytes=0-0`.
-   - Mặc định **128 luồng Extreme**: SmartCap soft-cap file nhỏ/vừa (`<256KB→1`, `<2MB→≤16`, `<16MB→≤32`); từ **≥16MB** mới Full-Max admit đủ **128** socket ngay (không ramp). Mode 64 dùng cùng bậc soft-cap.
+   - **Auto Max** bắt đầu với tối đa 4 kết nối và tăng khi tốc độ thực đo còn cải thiện. Chế độ này giảm số kết nối khi đã chạm trần và tạm dừng thăm dò khi máy chủ báo quá tải. Nếu máy chủ không hỗ trợ tải theo byte range, chương trình dùng một kết nối. Có thể chọn số kết nối cố định.
    - Khi một luồng hoàn thành sớm, hệ thống tự động chia đôi phần còn lại của phân đoạn lớn nhất (`_tryStealFromLargestSegment`) để không bị nghẽn đơn luồng ở cuối tệp.
 2. **Google "The Tail at Scale" Hedged Racing**:
    - Tự động phát hiện phân đoạn bị treo (`> 900 ms` không nhận dữ liệu) hoặc chạy chậm ở đuôi tệp, phóng luồng đua dự phòng sang IP biên khác; bên nào nhận dữ liệu hợp lệ trước sẽ chiếm quyền ghi nguyên tử.
@@ -88,9 +88,10 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 - Tải **`Duytai-Setup.exe`** từ [Releases](https://github.com/Doanduy09/HyperIDM-Ultra/releases) và chạy trực tiếp.
 - Sau Setup, mở `CAI-EXTENSION.txt` trong thư mục cài (hoặc làm theo bước dưới) để nạp extension.
 - **Cài extension (1 lần):** `chrome://extensions` → bật Developer mode → **Load unpacked** → chọn `%LOCALAPPDATA%\Programs\Duytai\extension` (Setup đã copy path vào Clipboard).
-- **Lệnh CLI nhanh** (mặc định 128 luồng):
+- **Lệnh CLI nhanh** (mặc định Auto Max, có thể chọn 128 kết nối cố định).
   ```powershell
   duytai-cli "https://example.com/file.zip"
+  duytai-cli "https://example.com/file.zip" auto
   duytai-cli "https://example.com/file.zip" 128
   duytai-cli "https://example.com/file.zip" 64
   ```
@@ -116,3 +117,11 @@ mkdir -p bin
 (cd native/duytai-turbo && go test ./... && CGO_ENABLED=0 go build -o ../../bin/duytai-turbo .)
 npm test
 ```
+
+### Chạy thử từ mã nguồn trên Windows
+
+Giải nén bản thử nghiệm có Go Turbo, mở PowerShell trong thư mục chứa `package.json` và chạy `npm start` với Node.js 22.5 trở lên. Mở địa chỉ mà máy chủ in ra trong PowerShell.
+
+### Đo tốc độ Auto Max
+
+Chạy `node scripts/bench-auto.mjs` để so sánh Auto Max với cấu hình 4 và 128 kết nối cố định trên máy chủ thử nghiệm nội bộ. Đặt `BENCH_ENGINE=go` để đo Go Turbo sau khi build binary. Trên Windows có thể đặt thêm `BENCH_IDM_EXE` trỏ tới `IDMan.exe` để đo IDM trên cùng nguồn. Báo cáo ghi tốc độ trung bình, số kết nối hoạt động cao nhất, lượng dữ liệu gửi qua kết nối dự phòng và kiểm tra SHA-256 của tệp. Tốc độ thực tế còn phụ thuộc vào nguồn tải, đường truyền và ổ ghi.
