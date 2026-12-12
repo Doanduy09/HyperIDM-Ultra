@@ -2,7 +2,7 @@
   <img src="assets/duytai-logo-256.png" width="128" height="128" alt="Duytai Downloader Logo" />
 </p>
 
-<h1 align="center">Duytai Downloader (v7.9.5)</h1>
+<h1 align="center">Duytai Downloader (v7.9.6)</h1>
 
 <p align="center">
   <b>Động cơ tăng tốc tải xuống đa nền tảng — Kiến trúc Hybrid Native có Chữ Ký Số (Code Signing) cho Windows, macOS & Android</b>
@@ -12,7 +12,7 @@
 
 ## ⚙️ Cấu Hình Hệ Thống & Thông Số Kỹ Thuật Theo Từng Nền Tảng
 
-Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.5**:
+Mọi phiên bản được biên dịch native cho từng hệ điều hành, sử dụng chung hệ thuật toán lõi **Duytai Engine v7.9.6**:
 
 | Thông Số Cấu Hình | **Windows (Desktop 64-Bit)** | **macOS (Universal App)** | **Android (Mobile Native)** |
 | :--- | :--- | :--- | :--- |
@@ -30,7 +30,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 
 ---
 
-## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.5)
+## 🧠 Kiến Trúc Động Cơ Cốt Lõi (Duytai Core v7.9.6)
 
 1. **Wave-0 Parallel Segment & Dynamic Work-Stealing**:
    - Chia tệp thành tối đa **64 hoặc 128 phân đoạn** ngay sau bước `HEAD` / `Range: bytes=0-0`.
@@ -129,6 +129,7 @@ Bản desktop tự thử lại lỗi kết nối tạm thời với thời gian 
 
 ### Tiện ích tải trên desktop
 
+- Trong danh sách tải của ứng dụng Windows, giữ chuột trái trên dòng rồi kéo lên hoặc xuống để chọn nhiều tệp. Giữ Ctrl khi kéo để thêm vào các mục đã chọn.
 - Hộp thoại thêm URL hiển thị tên, kích thước, khả năng tải tiếp và dung lượng còn trống trên ổ đích khi đo được. Chọn dùng lại tệp đã tải nếu cung cấp SHA-256 để DuyTai kiểm tra lại tệp cũ trước khi mở.
 - **Ưu tiên tải** chia thêm kết nối cho lượt Auto Max cùng máy chủ. Các lượt cùng nguồn chia sẻ thời gian chờ khi máy chủ trả HTTP 429 hoặc 503.
 - Lỗi ổ đĩa tạm thời chuyển lượt tải sang chờ. DuyTai kiểm tra ổ, dữ liệu đã ghi và nguồn trước khi thử lại.

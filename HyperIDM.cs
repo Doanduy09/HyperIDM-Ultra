@@ -28,9 +28,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Duytai 64-Bit")]
 [assembly: AssemblyCopyright("Copyright © 2026 DOANDUY. All rights reserved.")]
 [assembly: AssemblyTrademark("Duytai")]
-[assembly: AssemblyVersion("7.9.5.0")]
-[assembly: AssemblyFileVersion("7.9.5.0")]
-[assembly: AssemblyInformationalVersion("7.9.5")]
+[assembly: AssemblyVersion("7.9.6.0")]
+[assembly: AssemblyFileVersion("7.9.6.0")]
+[assembly: AssemblyInformationalVersion("7.9.6")]
 [assembly: ComVisible(false)]
 
 namespace HyperIDM
@@ -2476,9 +2476,175 @@ namespace HyperIDM
 
     internal sealed class DoubleBufferedDataGridView : DataGridView
     {
+        private readonly System.Windows.Forms.Timer rangeScrollTimer;
+        private readonly HashSet<DataGridViewRow> initialSelection = new HashSet<DataGridViewRow>();
+        private int anchorRow = -1;
+        private int rangeEnd = -1;
+        private Point mouseDownPoint;
+        private bool additiveRange;
+        private bool completingRange;
+
+        internal bool IsSelectingRange { get; private set; }
+        internal event Action<bool> RangeSelectionCompleted;
+
         public DoubleBufferedDataGridView()
         {
             DoubleBuffered = true;
+            rangeScrollTimer = new System.Windows.Forms.Timer { Interval = 75 };
+            rangeScrollTimer.Tick += ScrollSelectionOnTick;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && e.Clicks == 1 && (ModifierKeys & Keys.Shift) == 0)
+            {
+                HitTestInfo hit = HitTest(e.X, e.Y);
+                if (hit.RowIndex >= 0 && hit.ColumnIndex > 0)
+                {
+                    anchorRow = hit.RowIndex;
+                    mouseDownPoint = e.Location;
+                    additiveRange = (ModifierKeys & Keys.Control) != 0;
+                    initialSelection.Clear();
+                    if (additiveRange)
+                        foreach (DataGridViewRow row in SelectedRows) initialSelection.Add(row);
+                }
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (anchorRow < 0 || (e.Button & MouseButtons.Left) == 0)
+            {
+                base.OnMouseMove(e);
+                return;
+            }
+
+            if (!IsSelectingRange)
+            {
+                Size threshold = SystemInformation.DragSize;
+                if (Math.Abs(e.X - mouseDownPoint.X) < Math.Max(1, threshold.Width / 2) &&
+                    Math.Abs(e.Y - mouseDownPoint.Y) < Math.Max(1, threshold.Height / 2))
+                {
+                    base.OnMouseMove(e);
+                    return;
+                }
+                IsSelectingRange = true;
+                Capture = true;
+                rangeScrollTimer.Start();
+            }
+            SelectRangeAt(e.Location, false);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || !IsSelectingRange)
+            {
+                if (e.Button == MouseButtons.Left) ResetRange();
+                base.OnMouseUp(e);
+                return;
+            }
+
+            completingRange = true;
+            try
+            {
+                base.OnMouseUp(e);
+                SelectRangeAt(e.Location, true);
+            }
+            finally
+            {
+                completingRange = false;
+                CompleteRange();
+            }
+        }
+
+        protected override void OnCellClick(DataGridViewCellEventArgs e)
+        {
+            if (!IsSelectingRange) base.OnCellClick(e);
+        }
+
+        protected override void OnCellDoubleClick(DataGridViewCellEventArgs e)
+        {
+            if (!IsSelectingRange) base.OnCellDoubleClick(e);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!Disposing && !IsDisposed && !Capture && !completingRange)
+            {
+                if (IsSelectingRange) CompleteRange();
+                else ResetRange();
+            }
+        }
+
+        private void ScrollSelectionOnTick(object sender, EventArgs e)
+        {
+            if (!IsSelectingRange || (MouseButtons & MouseButtons.Left) == 0)
+            {
+                CompleteRange();
+                return;
+            }
+
+            Point point = PointToClient(MousePosition);
+            int first = FirstDisplayedScrollingRowIndex;
+            if (first < 0) return;
+            int bottom = ClientSize.Height - (HorizontalScrollBar.Visible ? HorizontalScrollBar.Height : 0);
+            if (point.Y < ColumnHeadersHeight + 12 && first > 0)
+                FirstDisplayedScrollingRowIndex = first - 1;
+            else if (point.Y >= bottom - 12 && first + DisplayedRowCount(false) < Rows.Count)
+                FirstDisplayedScrollingRowIndex = first + 1;
+            SelectRangeAt(point, false);
+        }
+
+        private void SelectRangeAt(Point point, bool force)
+        {
+            if (anchorRow < 0 || anchorRow >= Rows.Count) return;
+            int first = FirstDisplayedScrollingRowIndex;
+            if (first < 0) return;
+            int last = Math.Min(Rows.Count - 1, first + Math.Max(1, DisplayedRowCount(true)) - 1);
+            int right = ClientSize.Width - (VerticalScrollBar.Visible ? VerticalScrollBar.Width : 0);
+            int x = Math.Max(1, Math.Min(point.X, right - 2));
+            int endpoint = HitTest(x, point.Y).RowIndex;
+            if (endpoint < 0) endpoint = point.Y < ColumnHeadersHeight ? first : last;
+            if (!force && endpoint == rangeEnd) return;
+            rangeEnd = endpoint;
+            int lower = Math.Min(anchorRow, endpoint);
+            int upper = Math.Max(anchorRow, endpoint);
+            foreach (DataGridViewRow row in Rows)
+            {
+                bool selected = (row.Index >= lower && row.Index <= upper) || initialSelection.Contains(row);
+                if (row.Selected != selected) row.Selected = selected;
+            }
+        }
+
+        private void CompleteRange()
+        {
+            if (!IsSelectingRange) return;
+            bool additive = additiveRange;
+            ResetRange();
+            if (Capture) Capture = false;
+            Action<bool> completed = RangeSelectionCompleted;
+            if (completed != null) completed(additive);
+        }
+
+        private void ResetRange()
+        {
+            rangeScrollTimer.Stop();
+            IsSelectingRange = false;
+            anchorRow = -1;
+            rangeEnd = -1;
+            initialSelection.Clear();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                ResetRange();
+                rangeScrollTimer.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 
@@ -3381,7 +3547,8 @@ namespace HyperIDM
                     RefreshStatusSummaryText();
                 }
             };
-            gridJobs.SelectionChanged += delegate { RefreshStatusSummaryText(); };
+            gridJobs.SelectionChanged += delegate { if (!gridJobs.IsSelectingRange) RefreshStatusSummaryText(); };
+            gridJobs.RangeSelectionCompleted += ApplyDraggedSelection;
             gridJobs.CellDoubleClick += delegate(object s, DataGridViewCellEventArgs e)
             {
                 if (e.RowIndex >= 0 && e.ColumnIndex > 0) HandleRowDoubleClick(e.RowIndex);
@@ -3771,6 +3938,21 @@ namespace HyperIDM
             RefreshStatusSummaryText();
         }
 
+        private void ApplyDraggedSelection(bool additive)
+        {
+            foreach (DataGridViewRow row in gridJobs.Rows)
+            {
+                JobSnapshot job = row.Tag as JobSnapshot;
+                if (job == null) continue;
+                if (row.Selected) checkedJobIds.Add(job.Id);
+                else if (!additive) checkedJobIds.Remove(job.Id);
+                bool isChecked = checkedJobIds.Contains(job.Id);
+                if (row.Selected != isChecked) row.Selected = isChecked;
+                SetCellIfChanged(row.Cells[0], isChecked ? "☑" : "☐");
+            }
+            RenderJobsGrid(lastJobs);
+        }
+
         private void ToggleCheckedForSelectedRows()
         {
             for (int i = 0; i < gridJobs.SelectedRows.Count; i++)
@@ -3827,6 +4009,8 @@ namespace HyperIDM
 
         private void RenderJobsGrid(List<JobSnapshot> allJobs)
         {
+            // Keep row identities stable under the pointer while the progress poll is updating jobs.
+            if (gridJobs.IsSelectingRange) return;
             List<JobSnapshot> filtered = FilterJobs(allJobs);
             HashSet<string> selectedIds = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < gridJobs.SelectedRows.Count; i++)

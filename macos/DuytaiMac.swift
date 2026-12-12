@@ -271,7 +271,7 @@ final class DuytaiMacApp: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                     .card{max-width:620px;margin:40px auto;background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:24px}
                     h2{color:#0284c7;margin-top:0} code{background:#f1f5f9;padding:3px 6px;border-radius:4px}
                     </style></head><body><div class="card">
-                    <h2>⚡ Duytai Downloader v7.9.5 — Cần Node.js Runtime</h2>
+                    <h2>⚡ Duytai Downloader v7.9.6 — Cần Node.js Runtime</h2>
                     <p>Không tìm thấy hoặc không thể khởi chạy máy chủ Node.js cục bộ tại cổng <code>\(self.serverPort)</code>.</p>
                     <p>Vui lòng cài đặt Node.js 22.5+ trên macOS (ví dụ: <code>brew install node</code> hoặc tải từ <code>https://nodejs.org</code>), sau đó khởi động lại ứng dụng <b>Duytai.app</b>.</p>
                     </div></body></html>
