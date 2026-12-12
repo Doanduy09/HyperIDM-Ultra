@@ -199,6 +199,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Duytai-Windows
+          retention-days: 7
           path: |
             Duytai.exe
             Duytai-Setup.exe
@@ -319,5 +320,27 @@ jobs:
           gh release create "$TAG" release_bundle/* --draft --target "$GITHUB_SHA" \
             --title "Duytai ${TAG} — Windows + Browser Extension" --notes-file "$NOTES"
           gh release edit "$TAG" --draft=false --latest
+
+
+  cleanup-windows-artifacts:
+    needs: [publish-release, publish-windows-release]
+    if: "!cancelled() && (needs.publish-release.result == 'success' || needs.publish-windows-release.result == 'success')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Remove superseded Windows Actions artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-v$(node -p "require('./package.json').version")}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          node scripts/prune-windows-artifacts.mjs "$GITHUB_REPOSITORY" "$TAG" "$GITHUB_RUN_ID" --apply
 
 # [/VERIFIED-GOLDEN]
