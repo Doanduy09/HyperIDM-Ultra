@@ -35,6 +35,7 @@ Mọi phiên bản được biên dịch native cho từng hệ điều hành, s
 1. **Wave-0 Parallel Segment & Dynamic Work-Stealing**:
    - Chia tệp thành tối đa **64 hoặc 128 phân đoạn** ngay sau bước `HEAD` / `Range: bytes=0-0`.
    - **Auto Max** bắt đầu với tối đa 4 kết nối và tăng khi tốc độ thực đo còn cải thiện. Chế độ này giảm số kết nối khi đã chạm trần và tạm dừng thăm dò khi máy chủ báo quá tải. Nếu máy chủ không hỗ trợ tải theo byte range, chương trình dùng một kết nối. Có thể chọn số kết nối cố định.
+   - Trên desktop, Auto Max ghi nhớ số kết nối từng tăng tốc độ theo máy chủ và mạng đã đo. Hồ sơ có hiệu lực 24 giờ, khởi đầu tối đa 32 kết nối và bị bỏ khi máy chủ báo quá tải.
    - Khi một luồng hoàn thành sớm, hệ thống tự động chia đôi phần còn lại của phân đoạn lớn nhất (`_tryStealFromLargestSegment`) để không bị nghẽn đơn luồng ở cuối tệp.
 2. **Google "The Tail at Scale" Hedged Racing**:
    - Tự động phát hiện phân đoạn bị treo (`> 900 ms` không nhận dữ liệu) hoặc chạy chậm ở đuôi tệp, phóng luồng đua dự phòng sang IP biên khác; bên nào nhận dữ liệu hợp lệ trước sẽ chiếm quyền ghi nguyên tử.
@@ -122,6 +123,10 @@ npm test
 
 Giải nén bản thử nghiệm có Go Turbo, mở PowerShell trong thư mục chứa `package.json` và chạy `npm start` với Node.js 22.5 trở lên. Mở địa chỉ mà máy chủ in ra trong PowerShell.
 
+### Khôi phục khi mạng gián đoạn
+
+Bản desktop tự thử lại lỗi kết nối tạm thời với thời gian chờ tăng dần. Nếu đã tải một phần, nguồn phải còn hỗ trợ Range, khớp kích thước và ETag mạnh trước khi tự nối tiếp. Khi mở lại ứng dụng, các lượt tải đang chạy lúc chương trình dừng được kiểm tra và tải tiếp nếu nhật ký trên đĩa còn hợp lệ. Nút **Tạm dừng** dừng cả lượt tự thử lại.
+
 ### Đo tốc độ Auto Max
 
-Chạy `node scripts/bench-auto.mjs` để so sánh Auto Max với cấu hình 4 và 128 kết nối cố định trên máy chủ thử nghiệm nội bộ. Đặt `BENCH_ENGINE=go` để đo Go Turbo sau khi build binary. Trên Windows có thể đặt thêm `BENCH_IDM_EXE` trỏ tới `IDMan.exe` để đo IDM trên cùng nguồn. Báo cáo ghi tốc độ trung bình, số kết nối hoạt động cao nhất, lượng dữ liệu gửi qua kết nối dự phòng và kiểm tra SHA-256 của tệp. Tốc độ thực tế còn phụ thuộc vào nguồn tải, đường truyền và ổ ghi.
+Chạy `node scripts/bench-auto.mjs` để so sánh Auto Max với cấu hình 4 và 128 kết nối cố định trên máy chủ thử nghiệm nội bộ. Đặt `BENCH_ENGINE=go` để đo Go Turbo sau khi build binary. Trên Windows có thể đặt thêm `BENCH_IDM_EXE` trỏ tới `IDMan.exe` để đo IDM trên cùng nguồn. `BENCH_ROUNDS` đặt số lượt, `BENCH_MIB` đặt cỡ tệp và `BENCH_WARM_START=16` mô phỏng một hồ sơ đã học 16 kết nối. Báo cáo ghi tốc độ trung bình, số kết nối hoạt động cao nhất, lượng dữ liệu gửi qua kết nối dự phòng và kiểm tra SHA-256 của tệp. Tốc độ thực tế còn phụ thuộc vào nguồn tải, đường truyền và ổ ghi.

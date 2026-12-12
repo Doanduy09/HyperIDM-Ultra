@@ -600,6 +600,7 @@ class DownloadJob extends EventEmitter {
     this._runEpoch = 0;
     this._hlsAbortController = null;
     this.lastTryTime = options.lastTryTime || '';
+    this.originProfiles = options.originProfiles;
     this.autoMax = options.connectionMode === 'auto' || options.maxConnections == null;
     this.maxConnections = Math.min(Math.max(parseInt(options.maxConnections, 10) || 128, 1), 128);
     this.connectionBudget = this.maxConnections;
@@ -731,6 +732,7 @@ class DownloadJob extends EventEmitter {
       connectionMode: this.autoMax ? 'auto' : 'manual',
       engineUsed: this.engineUsed,
       connectionReason: this.connectionReason,
+      recoveryAt: this.recoveryAt ?? null,
       effectiveMaxConnections: Math.min(this.effectiveMaxConnections || this.maxConnections, this.connectionBudget, this._admittedConnections || this.maxConnections),
       admittedConnections: this._admittedConnections || this.maxConnections,
       videoQuality: this.videoQuality,
@@ -790,6 +792,7 @@ class DownloadJob extends EventEmitter {
   }
 
   async start() {
+    if (this._failureCleanup) await this._failureCleanup;
     if (this._nativeStopLock) {
       await this._nativeStopLock.catch(() => {});
     }
@@ -799,6 +802,9 @@ class DownloadJob extends EventEmitter {
     if (['downloading', 'probing', 'resolving', 'muxing', 'completed'].includes(this.status)) return;
     const epoch = ++this._runEpoch;
     this.error = null;
+    this._autoVerifiedConnections = 0;
+    this._autoProfileContext = this.originProfiles?.context?.();
+    this._autoCongested = false;
     this._rateLimitUntil = 0;
     this._speedWindow = [];
     this._etaSpeedEwma = 0;
@@ -1136,6 +1142,7 @@ class DownloadJob extends EventEmitter {
       stateFilePath: this.stateFilePath || '',
       maxConnections: this.maxConnections,
       autoMax: this.autoMax,
+      autoStartConnections: this._autoStartConnections(targetUrl),
       connectionBudget: this.connectionBudget,
       maxBytesLimit: this.maxBytesLimit || 0,
       headers: stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, targetUrl),
@@ -1261,6 +1268,7 @@ class DownloadJob extends EventEmitter {
           }
           if (typeof ev.effectiveConnections === 'number') this.effectiveMaxConnections = ev.effectiveConnections;
           if (typeof ev.connectionReason === 'string') this.connectionReason = ev.connectionReason;
+          if (ev.autoCongested) this._noteAutoCongestion();
           if (typeof ev.peakActiveWorkers === 'number') {
             this.peakActiveWorkers = Math.max(this.peakActiveWorkers || 0, ev.peakActiveWorkers);
           }
@@ -1399,6 +1407,8 @@ class DownloadJob extends EventEmitter {
           this._activeHedges = 0;
           this.etaSeconds = 0;
           this._releaseReservedPath();
+          if (ev.autoCongested) this._noteAutoCongestion();
+          this._autoVerifiedConnections = ev.autoVerifiedConnections || 0;
           this.engineUsed = 'go';
           this.status = 'completed';
           this.emit('update', this.toJSON());
@@ -2977,6 +2987,17 @@ class DownloadJob extends EventEmitter {
     return true;
   }
 
+  _autoStartConnections(url) {
+    if (!this.autoMax || this._nativeLimitBps > 0) return 4;
+    return Math.max(4, Math.min(32, this.originProfiles?.get(url) || 4));
+  }
+
+  _noteAutoCongestion() {
+    if (!this.autoMax || this._autoCongested) return;
+    this._autoCongested = true;
+    this.originProfiles?.forget(this.finalUrl || this.url);
+  }
+
   _startPacedWaveAdmission() {
     if (this._waveTimer) {
       clearInterval(this._waveTimer);
@@ -2985,8 +3006,9 @@ class DownloadJob extends EventEmitter {
     const targetCap = this._targetMaxConnections || this.maxConnections;
     if (this.autoMax) {
       this._admittedConnections = targetCap;
-      this.effectiveMaxConnections = Math.min(targetCap, 4);
-      this.connectionReason = this.acceptRanges ? 'measuring' : 'single-stream';
+      const start = this.acceptRanges && this.totalBytes >= 16 * 1024 * 1024 ? this._autoStartConnections(this.finalUrl) : 4;
+      this.effectiveMaxConnections = Math.min(targetCap, start);
+      this.connectionReason = !this.acceptRanges ? 'single-stream' : start > 4 ? 'known-origin' : 'measuring';
       this._autoSample = null;
       return;
     }
@@ -3722,6 +3744,7 @@ class DownloadJob extends EventEmitter {
     const isRateLimited = code === 429 || code === 503;
 
     if (isRateLimited) {
+      this._noteAutoCongestion();
       this._completedSinceDecrease = 0;
       this._lastCongestionAt = Date.now();
       const targetCap = this._targetMaxConnections || this.maxConnections;
@@ -3739,7 +3762,11 @@ class DownloadJob extends EventEmitter {
     if (seg.retries > maxRetries) {
       this.status = 'error';
       this.error = `Segment #${seg.id} failed after ${maxRetries} retries: ${msg}`;
-      this._abortAllWorkers().then(() => this._cleanupHandles());
+      this._failureCleanup = this._abortAllWorkers()
+        .then(() => this._saveStateJournal(true))
+        .finally(() => this._cleanupHandles())
+        .catch(() => {})
+        .finally(() => { this._failureCleanup = null; });
       this.emit('update', this.toJSON());
       return;
     }
@@ -3791,6 +3818,9 @@ class DownloadJob extends EventEmitter {
       return;
     }
     const count = Math.min(cap, this.effectiveMaxConnections);
+    if (sample.baseline > 0 && this.activeWorkers.size >= count && cap === this._targetMaxConnections) {
+      this._autoVerifiedConnections = count;
+    }
     if (count >= cap) {
       sample.baseline = 0;
       this.connectionReason = cap < this._targetMaxConnections ? 'shared-budget' : 'connection-cap';

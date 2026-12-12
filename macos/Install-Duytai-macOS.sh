@@ -28,7 +28,7 @@ elif [ -d "$SCRIPT_DIR/core" ]; then
   cp "$SCRIPT_DIR/duytai-native-host.sh" "$HOST_SH"
 else
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-  cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" "$ROOT_DIR/hash-worker.js" \
+  cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" "$ROOT_DIR/download-policies.js" "$ROOT_DIR/hash-worker.js" \
      "$ROOT_DIR/clipboard-batch.js" "$ROOT_DIR/cli.js" "$ROOT_DIR/duytai-native-host.js" "$CORE_DIR/"
   if [ -f "$ROOT_DIR/package.json" ]; then cp "$ROOT_DIR/package.json" "$CORE_DIR/"; fi
   cp -R "$ROOT_DIR/public" "$ROOT_DIR/extension" "$CORE_DIR/"

@@ -174,7 +174,7 @@ jobs:
           $stage = Join-Path $env:TEMP "duytai_stage_ci"
           Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path "$stage\public", "$stage\extension", "$stage\assets", "$stage\bin" -Force | Out-Null
-          foreach ($f in @("package.json","engine.js","server.js","idm-features.js","hash-worker.js","clipboard-batch.js","cli.js","duytai-native-host.js","HyperIDM.cs","app.manifest","Install-HyperIDM.ps1","Install-HyperIDM.bat","Duytai.exe","HyperIDM.exe")) {
+          foreach ($f in @("package.json","engine.js","server.js","idm-features.js","download-policies.js","hash-worker.js","clipboard-batch.js","cli.js","duytai-native-host.js","HyperIDM.cs","app.manifest","Install-HyperIDM.ps1","Install-HyperIDM.bat","Duytai.exe","HyperIDM.exe")) {
               if (Test-Path $f) { Copy-Item $f "$stage\$f" -Force }
           }
           Copy-Item "bin\duytai-turbo.exe" "$stage\bin\duytai-turbo.exe" -Force

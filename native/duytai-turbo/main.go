@@ -60,6 +60,8 @@ type StartConfig struct {
 	KeepStateOnComplete bool              `json:"keepStateOnComplete"`
 	InitialLimitBps     int64             `json:"initialLimitBps"`
 	ReservedPaths       []string          `json:"reservedPaths"`
+
+	AutoStartConnections int `json:"autoStartConnections"`
 }
 
 type ControlCommand struct {
@@ -139,6 +141,9 @@ type OutEvent struct {
 	StatusCode           int              `json:"statusCode,omitempty"`
 	Reason               string           `json:"reason,omitempty"`
 	Error                string           `json:"error,omitempty"`
+
+	AutoVerifiedConnections int  `json:"autoVerifiedConnections,omitempty"`
+	AutoCongested           bool `json:"autoCongested,omitempty"`
 }
 
 // nonBlockingEmitter writes NDJSON frames to stdout without letting a slow parent stall workers.
@@ -364,6 +369,8 @@ type TurboEngine struct {
 	canceledRequested bool
 	fatalErr          error
 	fatalStatusCode   int
+
+	autoVerifiedConnections int
 
 	downloadedBytes   atomic.Int64
 	sessionStartBytes int64
@@ -2306,6 +2313,9 @@ func (e *TurboEngine) tuneAutoMaxLocked(sample *autoMaxSample, now, bytes int64,
 		return
 	}
 	count := minInt(cap, e.effectiveConns)
+	if sample.baseline > 0 && e.activeWorkers >= count && cap == e.targetConns {
+		e.autoVerifiedConnections = count
+	}
 	if count >= cap {
 		sample.baseline = 0
 		e.connectionReason = "connection-cap"
@@ -2453,6 +2463,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 				activeNow := e.activeWorkers + e.activeHedges
 				effective := minInt(e.connectionBudget, minInt(e.effectiveConns, e.admittedConns))
 				reason := e.connectionReason
+				congested := e.lastCongestionMs > 0
 				// Periodically wake cond so tail-hedge idleMs/ETA thresholds or AIMD increases trigger promptly.
 				if e.activeWorkers < minInt(e.effectiveConns, e.admittedConns) && e.hasUnfinishedWorkLocked() {
 					e.cond.Broadcast()
@@ -2474,6 +2485,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 					ActiveWorkers:        activeNow,
 					EffectiveConnections: effective,
 					ConnectionReason:     reason,
+					AutoCongested:        congested,
 					PeakActiveWorkers:    int(e.peakActiveWorkers.Load()),
 					ReusedConns:          e.reusedConns.Load(),
 					HedgeWins:            e.hedgeWins.Load(),
@@ -2702,8 +2714,17 @@ func (e *TurboEngine) Run() int {
 	if e.cfg.AutoMax {
 		e.mu.Lock()
 		e.admittedConns = e.targetConns
-		e.effectiveConns = minInt(e.targetConns, 4)
+		start := 4
 		e.connectionReason = "measuring"
+		profileURL, profileErr := url.Parse(e.cfg.FinalURL)
+		finalURL, finalErr := url.Parse(e.finalURL)
+		if e.acceptRanges && e.totalBytes >= 16*1024*1024 && !e.limiter.IsLimited() &&
+			profileErr == nil && finalErr == nil && profileURL.Scheme == finalURL.Scheme &&
+			strings.EqualFold(profileURL.Host, finalURL.Host) && e.cfg.AutoStartConnections > 4 {
+			start = minInt(32, e.cfg.AutoStartConnections)
+			e.connectionReason = "known-origin"
+		}
+		e.effectiveConns = minInt(e.targetConns, start)
 		if !e.acceptRanges {
 			e.effectiveConns = 1
 			e.connectionReason = "single-stream"
@@ -2935,6 +2956,9 @@ func (e *TurboEngine) Run() int {
 		CdnIPs:             e.dialer.getRecordedIPs(),
 		Segments:           segs,
 		SegmentsSummarized: summarized,
+
+		AutoVerifiedConnections: e.autoVerifiedConnections,
+		AutoCongested:           e.lastCongestionMs > 0,
 	})
 	return 0
 }

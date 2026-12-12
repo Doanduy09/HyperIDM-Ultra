@@ -7,6 +7,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
+const { OriginProfiles, attachNetworkRecovery, canResumePartial } = require('./download-policies');
 const { version: APP_VERSION } = require('./package.json');
 const { DownloadJob, isGenericFileName, extractGoogleDriveFileId, parseGoogleDriveFolder, CloudResolver } = require('./engine');
 const idmFeatures = require('./idm-features');
@@ -25,6 +26,7 @@ const DATA_DIR = process.env.DUYTAI_DATA_DIR || (
 );
 const HISTORY_FILE = process.env.HYPER_IDM_HISTORY_FILE || path.join(DATA_DIR, 'jobs-history.json');
 const LEGACY_HISTORY_FILE = path.join(__dirname, 'jobs-history.json');
+const ORIGIN_PROFILES_FILE = path.join(DATA_DIR, 'auto-max-origins.json');
 const SCHEDULER_FILE = path.join(DATA_DIR, 'scheduler-config.json');
 const TOKEN_FILE = process.env.DUYTAI_TOKEN_FILE || path.join(DATA_DIR, 'auth.token');
 const ERROR_LOG_FILE = path.join(DATA_DIR, 'server-error.log');
@@ -32,6 +34,23 @@ const AUTH_TOKEN = (process.env.DUYTAI_API_TOKEN && process.env.DUYTAI_API_TOKEN
 const TRUSTED_CHROME_EXT_ORIGIN = 'chrome-extension://knpgakkbngbpcijjehpjflnflccdlaon';
 
 const jobs = new Map();
+const resumeAfterRestart = new Set();
+let profileRevision = 0;
+let savedProfileRevision = 0;
+let networkKey = '';
+let networkCheckedAt = 0;
+function currentNetworkKey() {
+  const now = Date.now();
+  if (now - networkCheckedAt >= 3000) {
+    const addresses = Object.entries(os.networkInterfaces()).flatMap(([name, entries]) =>
+      (entries || []).filter(item => !item.internal).map(item => name + '=' + item.address)
+    ).sort();
+    networkKey = crypto.createHash('sha256').update(addresses.join('|')).digest('hex').slice(0, 24);
+    networkCheckedAt = now;
+  }
+  return networkKey;
+}
+const originProfiles = new OriginProfiles(currentNetworkKey);
 
 function distributeConnectionBudgets() {
   const origins = new Map();
@@ -411,16 +430,21 @@ async function loadHistory() {
           idmFeatures.attachIdmFeatures(job, {
             baseDir: DEFAULT_SAVE_DIR,
             autoCategory: false,
-            verify: true
+            verify: true,
+            resolveFreshUrl: resolveFreshUrlForJob
           });
           if (item.idm) {
             const rawCat = item.idm.category;
             job.idmCategory = typeof rawCat === 'string' ? rawCat : (rawCat && rawCat.category ? String(rawCat.category) : null);
             job.idmChecksum = item.idm.checksum || { status: 'none' };
+            job.linkExpired = Boolean(item.idm.linkExpired);
           }
           if (item.endTime) job.endTime = Number(item.endTime) || 0;
           if (item.lastTryTime) job.lastTryTime = String(item.lastTryTime);
           jobs.set(job.id, job);
+          if ((item.status === 'downloading' || item.resumeAfterRestart) && hasDiskJournal && canResumePartial(job)) {
+            resumeAfterRestart.add(job);
+          }
         }
       }
     }
@@ -594,6 +618,7 @@ async function syncExistingDownloads() {
 function serializeJobsForHistory() {
   return Array.from(jobs.values()).map((j) => {
     const dto = j.toJSON();
+    if (resumeAfterRestart.has(j) && canResumePartial(j)) dto.resumeAfterRestart = true;
     const hasDiskJournal = Boolean(j.stateFilePath && (fs.existsSync(j.stateFilePath) || fs.existsSync(`${j.stateFilePath}.tmp`)));
     if ((dto.status === 'completed' || dto.segmentsSummarized || hasDiskJournal) && Array.isArray(dto.segments) && dto.segments.length > 0) {
       dto.segments = [];
@@ -622,6 +647,13 @@ function writeHistoryAtomicAsync() {
         return;
       }
       await fsp.rename(tmp, HISTORY_FILE);
+      const revision = profileRevision;
+      if (revision !== savedProfileRevision) {
+        const profilesTmp = ORIGIN_PROFILES_FILE + '.tmp';
+        await fsp.writeFile(profilesTmp, JSON.stringify(originProfiles.snapshot()), 'utf8');
+        await fsp.rename(profilesTmp, ORIGIN_PROFILES_FILE);
+        savedProfileRevision = revision;
+      }
     } catch {}
   });
   return historyWriteChain;
@@ -693,11 +725,24 @@ function broadcastState(immediate = false) {
 }
 
 function attachJobEvents(job) {
+  job.originProfiles = {
+    get: (url) => originProfiles.get(url),
+    context: currentNetworkKey,
+    forget: (url) => {
+      if (originProfiles.forget(url)) profileRevision++;
+    }
+  };
+  job.networkRecovery = attachNetworkRecovery(job, () => jobs.get(job.id) === job && !isShuttingDown);
   job.on('update', () => {
+    if (job.status !== 'paused') resumeAfterRestart.delete(job);
     broadcastState(false);
     scheduleSaveHistory(false);
   });
   job.on('completed', () => {
+    if (job.autoMax && !job._autoCongested && job._autoProfileContext === currentNetworkKey() && job.totalBytes >= 16 * 1024 * 1024 && job._autoVerifiedConnections >= 8) {
+      originProfiles.record(job.finalUrl || job.url, job._autoVerifiedConnections);
+      profileRevision++;
+    }
     broadcastState(true);
     scheduleSaveHistory(true);
     queueMicrotask(() => {
@@ -1302,6 +1347,12 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/pause-all' && req.method === 'POST') {
     let pausedCount = 0;
     for (const job of jobs.values()) {
+      resumeAfterRestart.delete(job);
+      if (job.recoveryAt != null) {
+        if (job.status === 'error') job.status = 'paused';
+        job.networkRecovery?.stop();
+        pausedCount++;
+      }
       if (['downloading', 'probing', 'resolving', 'muxing'].includes(job.status)) {
         await job.pause();
         pausedCount++;
@@ -1379,13 +1430,19 @@ const server = http.createServer(async (req, res) => {
     if (!job) return sendJson(res, 404, { error: 'Không tìm thấy tác vụ tải' }, req);
 
     if (action === 'pause') {
+      resumeAfterRestart.delete(job);
+      if (job.recoveryAt != null && job.status === 'error') job.status = 'paused';
+      job.networkRecovery?.stop();
       await job.pause();
+      scheduleSaveHistory(true);
       return sendJson(res, 200, job.toJSON(), req);
     }
     if (action === 'resume') {
       if (['downloading', 'probing', 'resolving', 'muxing', 'completed'].includes(job.status)) {
         return sendJson(res, 200, job.toJSON(), req);
       }
+      resumeAfterRestart.delete(job);
+      job.networkRecovery?.reset();
       job.error = null;
       job._rateLimitUntil = 0;
       if (Array.isArray(job.segments)) {
@@ -1428,6 +1485,8 @@ const server = http.createServer(async (req, res) => {
         job.isLocalOnly = false;
       }
       try {
+        resumeAfterRestart.delete(job);
+        job.networkRecovery?.reset();
         await job.restart();
         return sendJson(res, 200, job.toJSON(), req);
       } catch (e) {
@@ -1862,6 +1921,7 @@ async function gracefulShutdown() {
   try {
     await historyWriteChain.catch(() => {});
     for (const job of jobs.values()) {
+      if (job.status === 'downloading' && canResumePartial(job)) resumeAfterRestart.add(job);
       if (['downloading', 'probing', 'resolving', 'muxing'].includes(job.status)) {
         await job.pause().catch(() => {});
       }
@@ -1870,6 +1930,9 @@ async function gracefulShutdown() {
     const tmpHist = `${HISTORY_FILE}.shutdown.tmp`;
     fs.writeFileSync(tmpHist, JSON.stringify(serializeJobsForHistory()), 'utf8');
     fs.renameSync(tmpHist, HISTORY_FILE);
+    const profilesTmp = ORIGIN_PROFILES_FILE + '.tmp';
+    fs.writeFileSync(profilesTmp, JSON.stringify(originProfiles.snapshot()), 'utf8');
+    fs.renameSync(profilesTmp, ORIGIN_PROFILES_FILE);
     if (fs.existsSync(TOKEN_FILE)) {
       const curTok = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
       if (curTok === AUTH_TOKEN) fs.unlinkSync(TOKEN_FILE);
@@ -1886,7 +1949,10 @@ server.on('error', (err) => {
   process.exit(1);
 });
 
-loadHistory().then(() => {
+fsp.readFile(ORIGIN_PROFILES_FILE, 'utf8')
+  .then((raw) => originProfiles.restore(JSON.parse(raw)))
+  .catch(() => {})
+  .then(loadHistory).then(() => {
   startBrowserSqliteDownloadWatcher();
   startIdmSchedulerDaemon();
   server.listen(PORT, '127.0.0.1', () => {
@@ -1895,6 +1961,7 @@ loadHistory().then(() => {
       fs.writeFileSync(TOKEN_FILE, AUTH_TOKEN, { encoding: 'utf8', mode: 0o600 });
     } catch {}
     console.log(`[Duytai v${APP_VERSION} 64-Bit Engine] Listening on http://127.0.0.1:${PORT}`);
+    for (const job of resumeAfterRestart) job.networkRecovery?.scheduleStartup();
   });
 });
 // [/VERIFIED-GOLDEN]

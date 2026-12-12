@@ -54,7 +54,7 @@ Start-Sleep -Milliseconds 300
 
 Write-Host "[2/6] Copying Duytai 64-bit engine, Native Host & Browser Extension..." -ForegroundColor Yellow
 if ($sourceDir.TrimEnd('\') -ne $installDir.TrimEnd('\')) {
-    foreach ($f in @("package.json", "engine.js", "server.js", "idm-features.js", "hash-worker.js", "clipboard-batch.js", "cli.js", "duytai-native-host.js", "HyperIDM.cs", "app.manifest", "Install-HyperIDM.ps1")) {
+    foreach ($f in @("package.json", "engine.js", "server.js", "idm-features.js", "download-policies.js", "hash-worker.js", "clipboard-batch.js", "cli.js", "duytai-native-host.js", "HyperIDM.cs", "app.manifest", "Install-HyperIDM.ps1")) {
         if (Test-Path "$sourceDir\$f") {
             Copy-Item -Path "$sourceDir\$f" -Destination "$installDir\$f" -Force
         }

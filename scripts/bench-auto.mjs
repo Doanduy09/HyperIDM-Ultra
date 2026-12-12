@@ -9,10 +9,14 @@ import { performance } from 'node:perf_hooks';
 import { DownloadJob } from '../engine.js';
 
 const mib = 1024 * 1024;
-const payload = randomFillSync(Buffer.alloc(24 * mib));
+const size = Number(process.env.BENCH_MIB || 24);
+assert.ok(Number.isInteger(size) && size >= 16 && size <= 256);
+const payload = randomFillSync(Buffer.alloc(size * mib));
 const expected = createHash('sha256').update(payload).digest('hex');
 const engine = process.env.BENCH_ENGINE || 'js';
 const idm = process.env.BENCH_IDM_EXE;
+const warm = Number(process.env.BENCH_WARM_START || 0);
+assert.ok(Number.isInteger(warm) && warm >= 0 && warm <= 32);
 assert.ok(['js', 'go'].includes(engine), 'BENCH_ENGINE must be js or go');
 process.env.DUYTAI_DISABLE_NATIVE = engine === 'go' ? '0' : '1';
 const rounds = Number(process.env.BENCH_ROUNDS || 1);
@@ -28,9 +32,10 @@ function originFixture(shared) {
       return;
     }
     const end = Math.min(payload.length - 1, range?.[2] ? Number(range[2]) : payload.length - 1);
-    const headers = { 'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes', ETag: '"bench-auto"' };
+    const headers = { 'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes', 'Content-Type': 'application/octet-stream', ETag: '"bench-auto"' };
     if (range) headers['Content-Range'] = `bytes ${start}-${end}/${payload.length}`;
     res.writeHead(range ? 206 : 200, headers);
+    if (req.method === 'HEAD') { res.end(); return; }
     const stream = { res, offset: start, end };
     streams.add(stream);
     res.on('close', () => streams.delete(stream));
@@ -80,7 +85,9 @@ for (const shared of [true, false]) {
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   try {
     const url = `http://127.0.0.1:${server.address().port}/bench.bin`;
-    const modes = idm ? ['auto', 4, 128, 'IDM'] : ['auto', 4, 128];
+    const modes = ['auto', 4, 128];
+    if (warm) modes.push('auto-warm');
+    if (idm) modes.push('IDM');
     for (let round = 0; round < rounds; round++) {
       for (const mode of [...modes.slice(round % modes.length), ...modes.slice(0, round % modes.length)]) {
         const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'duytai-auto-'));
@@ -88,13 +95,15 @@ for (const shared of [true, false]) {
           const file = path.join(dir, 'bench.bin');
           try {
             const start = performance.now();
-            await runIdm(url, file);
+            await runIdm(url + '?run=' + round, file);
             const ms = Math.round(performance.now() - start);
             results.push({ scenario: shared ? 'shared-8-MiB/s' : 'per-connection-2-MiB/s', round: round + 1,
               mode, engine: 'IDM', ms, mibPerSecond: Number((payload.length / mib * 1000 / ms).toFixed(2)),
               peakWorkers: null, hedgeBytes: null });
           } catch (error) {
             console.error(error.message);
+            results.push({ scenario: shared ? 'shared-8-MiB/s' : 'per-connection-2-MiB/s', round: round + 1,
+              mode, engine: 'IDM', error: error.message });
             process.exitCode = 1;
           } finally {
             await fs.unlink(file).catch(() => {});
@@ -102,10 +111,12 @@ for (const shared of [true, false]) {
           }
           continue;
         }
+        const automatic = mode === 'auto' || mode === 'auto-warm';
         const job = new DownloadJob({
           url, saveDir: dir, fileName: 'bench.bin',
-          maxConnections: mode === 'auto' ? 128 : mode,
-          connectionMode: mode === 'auto' ? 'auto' : 'manual'
+          maxConnections: automatic ? 128 : mode,
+          connectionMode: automatic ? 'auto' : 'manual',
+          originProfiles: mode === 'auto-warm' ? { get: () => warm } : undefined
         });
         try {
           const start = performance.now();

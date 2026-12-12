@@ -2164,12 +2164,13 @@
         }
 
         const lastTry = formatLastTryTime(job.lastTryTime || job.endTime);
-        const safeStatusLabel = escapeHtml(statusVi[job.status] || job.status);
+        const statusLabel = job.recoveryAt ? 'Đang chờ thử lại' : (statusVi[job.status] || job.status);
+        const safeStatusLabel = escapeHtml(statusLabel);
         const safeChkText = escapeHtml(chkText);
         const safeChkTitle = escapeHtml(chkTitle);
         const progWidth = Math.max(0, Math.min(100, Number(job.progress || 0)));
         const isActiveJob = job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing';
-        const rowSig = `${isChecked}|${isSel}|${job.fileName}|${cat}|${job.totalBytes}|${job.status}|${prog}|${job.etaSeconds}|${speedText}|${activeSegs}/${segs.length || job.maxConnections || 64}|${lastTry}|${chkText}`;
+        const rowSig = `${isChecked}|${isSel}|${job.fileName}|${cat}|${job.totalBytes}|${statusLabel}|${prog}|${job.etaSeconds}|${speedText}|${activeSegs}/${segs.length || job.maxConnections || 64}|${lastTry}|${chkText}`;
 
         let tr = existingRows.get(job.id);
         if (!tr) {
@@ -2212,7 +2213,7 @@
               <div class="row-mini-actions">
                 ${safeChkText ? `<span class="chk-pill" title="${safeChkTitle}">${safeChkText}</span>` : ''}
                 <button class="mini-btn" data-action="progress" title="Mở Hộp thoại Tiến trình IDM">📊</button>
-                ${isActiveJob
+                ${isActiveJob || job.recoveryAt
                   ? `<button class="mini-btn" data-action="pause" title="Tạm dừng">⏸</button>`
                   : (job.status !== 'completed' ? `<button class="mini-btn" data-action="resume" title="Tiếp tục">▶</button>` : `<button class="mini-btn" data-action="open-file" title="Mở tệp">🚀</button>`)}
                 <button class="mini-btn" data-action="restart" title="Tải lại từ đầu (0 bytes)">🔄</button>
@@ -2427,7 +2428,9 @@
       document.getElementById('dlgWindowTitle').textContent = `${pct}% — ${job.fileName} — Duytai 64-Bit v7.9.4`;
       document.getElementById('dlgUrl').textContent = job.finalUrl || job.url;
       document.getElementById('dlgFileName').textContent = `${job.fileName} (${job.saveDir || defaultSaveDir})`;
-      document.getElementById('dlgStatus').textContent = statusMap[job.status] || job.status;
+      document.getElementById('dlgStatus').textContent = job.recoveryAt
+        ? 'Tự thử lại lúc ' + new Date(job.recoveryAt).toLocaleTimeString('vi-VN')
+        : (statusMap[job.status] || job.status);
       document.getElementById('dlgTotalSize').textContent = job.totalBytes > 0 ? formatBytes(job.totalBytes) : 'Đang xác định...';
       document.getElementById('dlgDownloaded').textContent = `${formatBytes(job.downloadedBytes)} (${pct}%)`;
 
@@ -2438,6 +2441,7 @@
 
       const segs = job.segments || [];
       const connectionReasons = {
+        'known-origin': 'Đang dùng số kết nối đã đo cho máy chủ này',
         measuring: 'Đang đo để chọn số luồng', 'throughput-plateau': 'Tăng luồng không tăng tốc',
         'disk-backpressure': 'Ổ đĩa đang ghi chậm', 'server-cooldown': 'Chờ máy chủ',
         'shared-budget': 'Chia kết nối cho các tệp cùng máy chủ', 'connection-cap': 'Đã đạt trần luồng',
