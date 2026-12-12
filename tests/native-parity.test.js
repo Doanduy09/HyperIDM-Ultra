@@ -126,6 +126,7 @@ test('Option 2 Native Go Turbo executes directly, proves Native Turbo header, an
     });
     const st1 = await (job1.start(), waitForTerminal(job1));
     assert.equal(st1, 'completed');
+    assert.ok(job1.toJSON().peakActiveWorkers > 0, 'Native worker peak must survive completion');
     assert.match(job1.serverHeader || '', /Native Turbo/i, `Expected Native Turbo header, got: ${job1.serverHeader}`);
     assert.equal(path.basename(job1.filePath), 'payload.bin');
     assert.equal(crypto.createHash('sha256').update(await fsp.readFile(job1.filePath)).digest('hex'), expectedSha);

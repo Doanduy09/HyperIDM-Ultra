@@ -122,6 +122,7 @@ for (const shared of [true, false]) {
           assert.equal(data.length, payload.length);
           assert.equal(createHash('sha256').update(data).digest('hex'), expected);
           assert.equal(state.engineUsed, engine, 'benchmark must use the requested engine');
+          assert.ok(state.peakActiveWorkers > 0, 'benchmark must record the worker peak');
           results.push({ scenario: shared ? 'shared-8-MiB/s' : 'per-connection-2-MiB/s', round: round + 1,
             mode, engine, ms, mibPerSecond: Number((payload.length / mib * 1000 / ms).toFixed(2)),
             peakWorkers: state.peakActiveWorkers, hedgeBytes: state.hedgeBytes });

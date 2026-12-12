@@ -1385,6 +1385,9 @@ class DownloadJob extends EventEmitter {
           if (typeof ev.reusedConns === 'number') this._reusedConns = ev.reusedConns;
           if (typeof ev.hedgeWins === 'number') this.hedgeWins = ev.hedgeWins;
           if (typeof ev.hedgeBytes === 'number') this.hedgeBytes = ev.hedgeBytes;
+          if (typeof ev.peakActiveWorkers === 'number') {
+            this.peakActiveWorkers = Math.max(this.peakActiveWorkers || 0, ev.peakActiveWorkers);
+          }
           this._nativeActiveWorkers = 0;
           if (Array.isArray(ev.cdnIps) && ev.cdnIps.length > 0) this.cdnIps = ev.cdnIps;
           if (Array.isArray(ev.segments) && ev.segments.length > 0) this.segments = ev.segments;
