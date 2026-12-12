@@ -143,6 +143,20 @@ Dán gói JSON vào hộp tải hàng loạt. Tệp lưu vào thư mục mang t�
 ```
 
 
+### Kiểm tra link, tải nền và sửa tệp theo khối
+
+- Trong hộp **Tải hàng loạt**, chọn **Kiểm tra link** để xem tên, kích thước, hỗ trợ Range và trạng thái của tối đa 24 link. Chỉ mục được chọn mới vào hàng đợi. Nguồn yêu cầu đăng nhập có thể cần mở tới trình duyệt để lấy link phù hợp.
+- Nút **Tải nền** trên thanh trạng thái áp trần 1 MiB/s, hoặc mức thấp hơn nếu đã đặt. Tắt chế độ này để khôi phục mức giới hạn đã chọn trước đó. Chế độ tải nền có hiệu lực trong phiên đang chạy.
+- Công cụ sửa tệp nhận bản kê JSON SHA-256 theo khối. Nếu có một bản gốc đáng tin cậy, tạo bản kê từ tệp đó rồi dùng để sửa bản tải lỗi.
+
+```powershell
+node cli.js repair-manifest ".\ban-dung.iso" ".\iso.repair.json" "https://mirror.example.com/ban-dung.iso"
+node cli.js repair ".\ban-loi.iso" ".\iso.repair.json" ".\ban-da-sua.iso"
+```
+
+Mirror phải là nguồn công khai có hỗ trợ HTTP Range. DuyTai giữ tệp gốc và chỉ công bố bản đã sửa sau khi kiểm tra SHA-256 toàn tệp. Thư mục đầu ra cần hỗ trợ hard link (ví dụ NTFS). Chỉ dùng bản kê từ nguồn đáng tin cậy. Lệnh in số byte tái sử dụng và số byte tải mới đã xác minh.
+
+
 ### Đo tốc độ Auto Max
 
 Chạy `node scripts/bench-auto.mjs` để so sánh Auto Max với cấu hình 4 và 128 kết nối cố định trên máy chủ thử nghiệm nội bộ. Đặt `BENCH_ENGINE=go` để đo Go Turbo sau khi build binary. Trên Windows có thể đặt thêm `BENCH_IDM_EXE` trỏ tới `IDMan.exe` để đo IDM trên cùng nguồn. `BENCH_ROUNDS` đặt số lượt, `BENCH_MIB` đặt cỡ tệp và `BENCH_WARM_START=16` mô phỏng một hồ sơ đã học 16 kết nối. Báo cáo ghi tốc độ trung bình, số kết nối hoạt động cao nhất, lượng dữ liệu gửi qua kết nối dự phòng và kiểm tra SHA-256 của tệp. Tốc độ thực tế còn phụ thuộc vào nguồn tải, đường truyền và ổ ghi.

@@ -2499,9 +2499,9 @@ class DownloadJob extends EventEmitter {
     this.emit('update', this.toJSON());
   }
 
-  async _probeUrl(targetUrl, redirectCount = 0, reqHeaders = null, rateRetryCount = 0, epoch = this._runEpoch) {
+  async _probeUrl(targetUrl, redirectCount = 0, reqHeaders = null, rateRetryCount = 0, epoch = this._runEpoch, signal) {
     if (redirectCount > 10) throw new Error('Too many redirects');
-    if (epoch !== this._runEpoch || this.status === 'canceled') {
+    if (signal?.aborted || epoch !== this._runEpoch || this.status === 'canceled') {
       throw new Error('Probe aborted');
     }
     if (redirectCount === 0 && !this._rootIsPublic) {
@@ -2509,7 +2509,7 @@ class DownloadJob extends EventEmitter {
     }
     const safeParsed = await this._assertSubresourceSafe(targetUrl);
     await this._waitForOrigin(targetUrl, epoch);
-    if (epoch !== this._runEpoch || this.status === 'canceled') {
+    if (signal?.aborted || epoch !== this._runEpoch || this.status === 'canceled') {
       throw new Error('Probe aborted');
     }
     const parsed = new URL(targetUrl);
@@ -2552,6 +2552,7 @@ class DownloadJob extends EventEmitter {
         method: 'GET',
         agent: isHttps ? sharedHttpsAgent : sharedHttpAgent,
         headers: probeHeaders,
+        signal,
         timeout: 15000,
         rejectUnauthorized: !this.allowInsecureTls,
         ...(pinnedLookup ? { lookup: pinnedLookup } : {})
@@ -2569,7 +2570,7 @@ class DownloadJob extends EventEmitter {
             const prevKey = Object.keys(nextHeaders).find(k => k.toLowerCase() === 'cookie') || 'Cookie';
             nextHeaders[prevKey] = nextHeaders[prevKey] ? `${nextHeaders[prevKey]}; ${newCookies}` : newCookies;
           }
-          this._probeUrl(nextUrl, redirectCount + 1, nextHeaders, 0, epoch).then(resolve).catch(reject);
+          this._probeUrl(nextUrl, redirectCount + 1, nextHeaders, 0, epoch, signal).then(resolve).catch(reject);
           return;
         }
 
@@ -2636,7 +2637,7 @@ class DownloadJob extends EventEmitter {
                 const prevKey = Object.keys(nextHeaders).find(k => k.toLowerCase() === 'cookie') || 'Cookie';
                 nextHeaders[prevKey] = nextHeaders[prevKey] ? `${nextHeaders[prevKey]}; ${newCookies}` : newCookies;
               }
-              this._probeUrl(nextTargetUrl, redirectCount + 1, nextHeaders, 0, epoch).then(resolve).catch(reject);
+              this._probeUrl(nextTargetUrl, redirectCount + 1, nextHeaders, 0, epoch, signal).then(resolve).catch(reject);
               return;
             }
 
@@ -2665,7 +2666,7 @@ class DownloadJob extends EventEmitter {
             if (!ok || epoch !== this._runEpoch || this.status === 'canceled') {
               return reject(new Error('Probe aborted'));
             }
-            return this._probeUrl(targetUrl, redirectCount, activeHeaders, rateRetryCount + 1, epoch).then(resolve, reject);
+            return this._probeUrl(targetUrl, redirectCount, activeHeaders, rateRetryCount + 1, epoch, signal).then(resolve, reject);
           });
           return;
         }

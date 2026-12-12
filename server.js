@@ -71,6 +71,46 @@ function noteOriginCooldown(url, until) {
   broadcastState(false);
 }
 
+async function checkDownloadLink(url, existing, signal) {
+  const row = { url, state: 'unknown', fileName: '', totalBytes: null, acceptRanges: null };
+  let original;
+  try { original = new URL(url); } catch { return { ...row, state: 'blocked' }; }
+  if (!/^https?:$/.test(original.protocol) || original.username || original.password || url.length > 4096) {
+    return { ...row, state: 'blocked' };
+  }
+  if (existing.has(url)) return { ...row, state: 'already-added' };
+  if (getOriginCooldown(url)) return { ...row, state: 'cooldown' };
+  const probe = new DownloadJob({ url, saveDir: DEFAULT_SAVE_DIR, enforceSafeUrl: true });
+  probe.getOriginCooldown = getOriginCooldown;
+  probe.on('origin-cooldown', noteOriginCooldown);
+  const stop = new AbortController();
+  const abort = () => stop.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) abort();
+  const timer = setTimeout(abort, 7000);
+  try {
+    const info = await new Promise((resolve, reject) => {
+      if (stop.signal.aborted) { reject(new Error('Batch check aborted')); return; }
+      stop.signal.addEventListener('abort', () => reject(new Error('Batch check aborted')), { once: true });
+      probe._probeUrl(url, 0, null, 0, undefined, stop.signal).then(resolve, reject);
+    });
+    const state = info.totalBytes <= 0 && /^text\/html\b/i.test(info.mimeType || '') ? 'unknown' : 'available';
+    return { ...row, state, fileName: sanitizeOptionalFileName(info.fileName),
+      totalBytes: info.totalBytes > 0 ? info.totalBytes : null, acceptRanges: Boolean(info.acceptRanges) };
+  } catch (error) {
+    const msg = String(error?.message || '');
+    if (getOriginCooldown(url) || /HTTP(?: Error)? (?:429|503)\b/.test(msg)) row.state = 'cooldown';
+    else if (/HTTP(?: Error)? (?:404|410)\b/.test(msg)) row.state = 'unavailable';
+    else if (/HTTP(?: Error)? (?:401|403)\b/.test(msg)) row.state = 'auth';
+    else if (/blocked|only supports|not allowed|protocol/i.test(msg)) row.state = 'blocked';
+    return row;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+    await probe.cancel(false).catch(() => {});
+  }
+}
+
 function distributeConnectionBudgets() {
   const origins = new Map();
   const now = Date.now();
@@ -99,6 +139,19 @@ const sseClients = new Set();
 const interceptQueue = [];
 const recentInterceptedUrls = new Map();
 const speedLimiter = new idmFeatures.SpeedLimiter(() => jobs.values());
+const BACKGROUND_LIMIT_BPS = 1024 * 1024;
+let configuredGlobalLimitBps = 0;
+let backgroundMode = false;
+let runningBatchChecks = 0;
+
+function speedLimitState() {
+  return { globalLimitBps: speedLimiter.globalBps, configuredGlobalLimitBps, backgroundMode, backgroundLimitBps: BACKGROUND_LIMIT_BPS };
+}
+
+function applyGlobalLimit() {
+  const effective = backgroundMode ? Math.min(configuredGlobalLimitBps || BACKGROUND_LIMIT_BPS, BACKGROUND_LIMIT_BPS) : configuredGlobalLimitBps;
+  speedLimiter.setGlobalLimit(effective);
+}
 let lastExtensionActivityAt = 0;
 let stateRevision = 1;
 
@@ -738,7 +791,7 @@ function broadcastState(immediate = false) {
     revision: stateRevision,
     timestamp: now,
     defaultSaveDir: DEFAULT_SAVE_DIR,
-    globalLimitBps: speedLimiter.globalBps,
+    ...speedLimitState(),
     extensionConnected: (now - lastExtensionActivityAt) < 10 * 60 * 1000,
     jobs: serializeJobsForSnapshot()
   });
@@ -1013,7 +1066,7 @@ const server = http.createServer(async (req, res) => {
       revision: stateRevision,
       timestamp: Date.now(),
       defaultSaveDir: DEFAULT_SAVE_DIR,
-      globalLimitBps: speedLimiter.globalBps,
+      ...speedLimitState(),
       extensionConnected: (Date.now() - lastExtensionActivityAt) < 10 * 60 * 1000,
       jobs: serializeJobsForSnapshot()
     })}\n\n`);
@@ -1038,7 +1091,7 @@ const server = http.createServer(async (req, res) => {
       activeJobs: activeCount,
       totalSpeedBps,
       interceptCount: interceptQueue.length,
-      globalLimitBps: speedLimiter.globalBps,
+      ...speedLimitState(),
       extensionConnected: (Date.now() - lastExtensionActivityAt) < 10 * 60 * 1000
     }, req);
   }
@@ -1063,7 +1116,7 @@ const server = http.createServer(async (req, res) => {
       version: APP_VERSION,
       revision: stateRevision,
       defaultSaveDir: DEFAULT_SAVE_DIR,
-      globalLimitBps: speedLimiter.globalBps,
+      ...speedLimitState(),
       extensionConnected: (Date.now() - lastExtensionActivityAt) < 10 * 60 * 1000,
       jobs: serializeJobsForSnapshot()
     }, req);
@@ -1285,6 +1338,40 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Batch Queue Endpoint
+  if (pathname === '/api/batch-check' && req.method === 'POST') {
+    if (runningBatchChecks >= 2) return sendJson(res, 429, { error: 'Đang kiểm tra danh sách khác. Vui lòng thử lại sau.' }, req);
+    runningBatchChecks++;
+    const checks = new AbortController();
+    const stopChecks = () => checks.abort();
+    res.once('close', stopChecks);
+    try {
+      const body = await readJsonBody(req);
+      const urls = body.pack ? parseDownloadPack(body.pack).files.map(file => file.url)
+        : idmFeatures.expandBatchPattern(String(body.text || ''));
+      if (urls.length < 1 || urls.length > 24) return sendJson(res, 400, { error: 'Mỗi lần kiểm tra cần từ 1 đến 24 link' }, req);
+      const existing = new Set();
+      for (const job of jobs.values()) {
+        if (job.status !== 'error' && job.status !== 'canceled' &&
+            (job.status !== 'completed' || job.filePath && fs.existsSync(job.filePath))) existing.add(job.url);
+      }
+      const results = new Array(urls.length);
+      let cursor = 0;
+      await Promise.all(Array.from({ length: Math.min(3, urls.length) }, async () => {
+        while (cursor < urls.length && !res.destroyed) {
+          const index = cursor++;
+          results[index] = await checkDownloadLink(urls[index], existing, checks.signal);
+        }
+      }));
+      if (!res.destroyed) return sendJson(res, 200, { results }, req);
+    } catch (error) {
+      return sendJson(res, 400, { error: error.message }, req);
+    } finally {
+      res.off('close', stopChecks);
+      runningBatchChecks--;
+    }
+  }
+
+
   if (pathname === '/api/download-packs' && req.method === 'POST') {
     try {
       const body = await readJsonBody(req);
@@ -1313,6 +1400,15 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Global or Per-Job Speed Limiter Endpoint
+  if (pathname === '/api/background-mode' && req.method === 'POST') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    if (typeof body.enabled !== 'boolean') return sendJson(res, 400, { error: 'Chế độ tải nền cần giá trị bật hoặc tắt' }, req);
+    backgroundMode = body.enabled;
+    applyGlobalLimit();
+    broadcastState(true);
+    return sendJson(res, 200, { ok: true, ...speedLimitState() }, req);
+  }
+
   if (pathname === '/api/limit' && req.method === 'POST') {
     try {
       const body = await readJsonBody(req);
@@ -1320,10 +1416,11 @@ const server = http.createServer(async (req, res) => {
       if (body.jobId) {
         speedLimiter.setJobLimit(body.jobId, bps);
       } else {
-        speedLimiter.setGlobalLimit(bps);
+        configuredGlobalLimitBps = Math.max(0, Number.isFinite(bps) ? bps : 0);
+        applyGlobalLimit();
       }
       broadcastState();
-      return sendJson(res, 200, { ok: true, globalLimitBps: speedLimiter.globalBps }, req);
+      return sendJson(res, 200, { ok: true, ...speedLimitState() }, req);
     } catch (e) {
       return sendJson(res, 400, { error: e.message }, req);
     }

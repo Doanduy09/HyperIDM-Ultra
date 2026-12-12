@@ -1457,6 +1457,7 @@
     </div>
     <div class="sb-right">
       <div class="sb-item">💾 Ghép 99%: <b style="color:var(--green);">0 ms In-Place</b></div>
+      <button class="btn-std" id="sbBackgroundMode" aria-pressed="false" onclick="toggleBackgroundMode()" title="Giới hạn ở 1 MiB/s hoặc mức thấp hơn đã đặt">Tải nền</button>
       <div class="sb-item" id="sbTrayInfo">🟢 Bắt link ngầm: Bật</div>
     </div>
   </div>
@@ -1636,9 +1637,11 @@
       <div class="dialog-body">
         <div class="form-row">
           <label>Danh sách URL hoặc gói tải JSON (Mỗi dòng 1 link hoặc dùng ký hiệu mẫu như <code>https://cdn.com/part[01-10].zip</code>):</label>
-          <textarea id="batchUrlsInput" rows="6" placeholder="https://example.com/file1.zip&#10;https://example.com/file2.zip"></textarea>
+          <textarea id="batchUrlsInput" rows="6" oninput="resetBatchCheck()" placeholder="https://example.com/file1.zip&#10;https://example.com/file2.zip"></textarea>
         </div>
         <div class="form-row">
+          <div id="batchCheckStatus" role="status" style="margin-bottom:6px;"></div>
+          <div id="batchCheckList" hidden style="max-height:180px;overflow:auto;"></div>
           <label>Số luồng mỗi tệp:</label>
           <select id="batchConnSelect">
             <option value="auto" selected>Auto Max</option>
@@ -1651,6 +1654,7 @@
       <div class="dialog-footer">
         <span style="font-size:11px; color:var(--text-muted);">Hàng đợi tự động điều phối tải tuần tự/song song thông minh</span>
         <div style="display:flex; gap:6px;">
+          <button class="btn-std" onclick="checkBatchModal()">Kiểm tra link</button>
           <button class="btn-std primary" onclick="submitBatchModal()">🚀 Thêm vào Hàng đợi & Bắt đầu</button>
           <button class="btn-std" onclick="closeModal('batchModalBackdrop')">Đóng</button>
         </div>
@@ -1847,6 +1851,9 @@
     let pendingInterceptMeta = null;
     const queuedIntercepts = [];
     let lastGlobalLimitBps = 0;
+    let backgroundMode = false;
+    let checkedBatch = null;
+    let batchCheckSequence = 0;
     const globalSpeedHistory = new Array(45).fill(0);
     const knownJobIds = new Set();
     let initialSnapshotLoaded = false;
@@ -2310,11 +2317,15 @@
         if (modalDir && !modalDir.value) modalDir.value = defaultSaveDir;
       }
       if (typeof data.globalLimitBps === 'number') {
-        lastGlobalLimitBps = data.globalLimitBps;
+        lastGlobalLimitBps = data.configuredGlobalLimitBps ?? data.globalLimitBps;
+        backgroundMode = data.backgroundMode === true;
+        const button = document.getElementById('sbBackgroundMode');
+        button.setAttribute('aria-pressed', String(backgroundMode));
+        button.textContent = backgroundMode ? 'Tải nền: Bật' : 'Tải nền';
         const optModal = document.getElementById('optionsModalBackdrop');
         const limitEl = document.getElementById('optGlobalLimitKB');
         if (limitEl && (!optModal || !optModal.classList.contains('open'))) {
-          limitEl.value = Math.round(data.globalLimitBps / 1024);
+          limitEl.value = Math.round(lastGlobalLimitBps / 1024);
         }
       }
 
@@ -3050,6 +3061,78 @@
       document.getElementById('batchModalBackdrop').classList.add('open');
     }
 
+    function resetBatchCheck() {
+      batchCheckSequence++;
+      checkedBatch = null;
+      const list = document.getElementById('batchCheckList');
+      list.replaceChildren();
+      list.hidden = true;
+      document.getElementById('batchCheckStatus').textContent = '';
+    }
+
+    async function checkBatchModal() {
+      const text = document.getElementById('batchUrlsInput').value.trim();
+      if (!text) return;
+      resetBatchCheck();
+      const sequence = batchCheckSequence;
+      const status = document.getElementById('batchCheckStatus');
+      const list = document.getElementById('batchCheckList');
+      let pack;
+      if (text.startsWith('{')) {
+        try { pack = JSON.parse(text); } catch { status.textContent = 'Gói tải JSON chưa hợp lệ'; return; }
+      }
+      status.textContent = 'Đang kiểm tra link…';
+      try {
+        const response = await apiFetch('/api/batch-check', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(pack ? { pack } : { text })
+        });
+        const data = await response.json();
+        if (sequence !== batchCheckSequence) return;
+        if (!response.ok) throw new Error(data.error || 'Không kiểm tra được link');
+        const labels = {
+          available: 'Có phản hồi', unknown: 'Chưa xác minh', auth: 'Có thể cần đăng nhập',
+          unavailable: 'Không tìm thấy', cooldown: 'Máy chủ yêu cầu chờ',
+          blocked: 'Nguồn bị chặn', 'already-added': 'Đã có trong danh sách'
+        };
+        checkedBatch = { text, results: data.results };
+        let ready = 0;
+        data.results.forEach((item, index) => {
+          if (item.state === 'available') ready++;
+          const row = document.createElement('label');
+          row.style.cssText = 'display:flex;align-items:flex-start;gap:8px;padding:5px;overflow-wrap:anywhere;';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.value = String(index);
+          checkbox.checked = item.state === 'available';
+          checkbox.disabled = item.state === 'blocked';
+          const label = document.createElement('span');
+          let source = item.fileName || 'URL chưa hợp lệ';
+          if (!item.fileName) {
+            try { const url = new URL(item.url); source = url.hostname + url.pathname; } catch {}
+          }
+          label.textContent = [source, labels[item.state] || labels.unknown,
+            item.totalBytes > 0 ? formatBytes(item.totalBytes) : 'Chưa biết kích thước',
+            item.acceptRanges === true ? 'Có Range' : ''].filter(Boolean).join(' · ');
+          row.append(checkbox, label);
+          list.append(row);
+        });
+        list.hidden = false;
+        status.textContent = ready + ' / ' + data.results.length + ' link có phản hồi. Chọn các mục cần tải.';
+      } catch (error) {
+        if (sequence === batchCheckSequence) status.textContent = error.message;
+      }
+    }
+
+    async function toggleBackgroundMode() {
+      const applied = await apiFetch('/api/background-mode', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !backgroundMode })
+      }).catch(() => null);
+      if (!applied?.ok) alert('Không đổi được chế độ tải nền');
+    }
+
+
     async function submitBatchModal() {
       const text = document.getElementById('batchUrlsInput').value.trim();
       if (!text) return;
@@ -3058,16 +3141,24 @@
       if (text.startsWith('{')) {
         try { pack = JSON.parse(text); } catch { alert('Gói tải JSON chưa hợp lệ'); return; }
       }
+      let data = pack ? { pack, ...connection } : { text, ...connection };
+      if (checkedBatch?.text === text) {
+        const selection = Array.from(document.querySelectorAll('#batchCheckList input:checked'), input => Number(input.value));
+        if (!selection.length) { alert('Chọn ít nhất một link để tải'); return; }
+        data = pack ? { pack: { ...pack, files: selection.map(index => pack.files[index]) }, ...connection }
+          : { urls: selection.map(index => checkedBatch.results[index].url), enforceSafeUrl: true, ...connection };
+      }
       const response = await apiFetch(pack ? '/api/download-packs' : '/api/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(pack ? { pack, ...connection } : { text, ...connection })
+        body: JSON.stringify(data)
       });
       if (!response.ok) {
         alert((await response.json().catch(() => ({}))).error || 'Không thêm được vào hàng đợi');
         return;
       }
       document.getElementById('batchUrlsInput').value = '';
+      resetBatchCheck();
       closeModal('batchModalBackdrop');
     }
 

@@ -40,7 +40,7 @@ if command -v go >/dev/null 2>&1 && [ -d "$ROOT_DIR/native/duytai-turbo" ]; then
 fi
 
 echo "[2/4] Bundling Duytai Cross-Platform Core + Extension..."
-cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" "$ROOT_DIR/download-policies.js" "$ROOT_DIR/hash-worker.js" \
+cp "$ROOT_DIR/server.js" "$ROOT_DIR/engine.js" "$ROOT_DIR/idm-features.js" "$ROOT_DIR/download-policies.js" "$ROOT_DIR/verified-repair.js" "$ROOT_DIR/hash-worker.js" \
    "$ROOT_DIR/clipboard-batch.js" "$ROOT_DIR/cli.js" "$ROOT_DIR/duytai-native-host.js" \
    "$APP_BUNDLE/Contents/Resources/core/"
 if [ -f "$ROOT_DIR/package.json" ]; then cp "$ROOT_DIR/package.json" "$APP_BUNDLE/Contents/Resources/core/"; fi

@@ -10,11 +10,28 @@ async function main() {
   if (!url || url === '--help' || url === '-h') {
     console.log(`Duytai v${version} CLI — Auto Max Download Accelerator`);
     console.log('Usage: duytai-cli <http(s)://url> [auto|1..128] [saveDir]');
+    console.log('       duytai-cli repair <tệp-gốc> <bản-kê.json> <tệp-đầu-ra>');
+    console.log('       duytai-cli repair-manifest <tệp-đúng> <bản-kê.json> <mirror> [mirror...]');
     process.exit(url ? 0 : 1);
   }
   if (url === '--version' || url === '-v') {
     console.log(`v${version}`);
     process.exit(0);
+  }
+  if (url === 'repair-manifest') {
+    const [input, manifest, ...mirrors] = process.argv.slice(3);
+    if (!input || !manifest || !mirrors.length) throw new Error('Cần tệp đã xác minh, đường dẫn bản kê mới và ít nhất một mirror');
+    const { makeRepairManifest } = require('./verified-repair');
+    console.log(JSON.stringify(await makeRepairManifest(input, manifest, mirrors), null, 2));
+    return;
+  }
+  if (url === 'repair') {
+    const [input, manifest, output] = process.argv.slice(3);
+    if (!input || !manifest || !output) throw new Error('Cần tệp gốc, bản kê JSON và đường dẫn đầu ra');
+    const { readRepairManifest, repairWithManifest } = require('./verified-repair');
+    const result = await repairWithManifest(input, output, await readRepairManifest(manifest));
+    console.log(JSON.stringify(result, null, 2));
+    return;
   }
   if (!/^https?:\/\//i.test(url)) {
     console.error(`❌ Invalid URL (must start with http:// or https://): ${url}`);
