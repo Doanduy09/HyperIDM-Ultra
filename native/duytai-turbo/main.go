@@ -61,7 +61,8 @@ type StartConfig struct {
 	InitialLimitBps     int64             `json:"initialLimitBps"`
 	ReservedPaths       []string          `json:"reservedPaths"`
 
-	AutoStartConnections int `json:"autoStartConnections"`
+	AutoStartConnections  int   `json:"autoStartConnections"`
+	InitialOriginCooldown int64 `json:"initialOriginCooldown"`
 }
 
 type ControlCommand struct {
@@ -143,7 +144,10 @@ type OutEvent struct {
 	Error                string           `json:"error,omitempty"`
 
 	AutoVerifiedConnections int  `json:"autoVerifiedConnections,omitempty"`
-	AutoCongested           bool `json:"autoCongested,omitempty"`
+	AutoCongested           bool     `json:"autoCongested,omitempty"`
+	CooldownUntil           int64    `json:"cooldownUntil,omitempty"`
+	RetryEvents              int64   `json:"retryEvents,omitempty"`
+	LastWriteMs              *float64 `json:"lastWriteMs,omitempty"`
 }
 
 // nonBlockingEmitter writes NDJSON frames to stdout without letting a slow parent stall workers.
@@ -371,6 +375,9 @@ type TurboEngine struct {
 	fatalStatusCode   int
 
 	autoVerifiedConnections int
+	originCooldownUntil     int64
+	retryEvents             atomic.Int64
+	lastWriteMicros         atomic.Int64
 
 	downloadedBytes   atomic.Int64
 	sessionStartBytes int64
@@ -492,6 +499,7 @@ func newTurboEngine(cfg StartConfig, emitter *nonBlockingEmitter) *TurboEngine {
 		connectionBudget: cfg.ConnectionBudget,
 	}
 	e.cond = sync.NewCond(&e.mu)
+	e.originCooldownUntil = cfg.InitialOriginCooldown
 	if e.finalURL == "" {
 		e.finalURL = cfg.URL
 	}
@@ -857,23 +865,47 @@ func parseContentDispositionFilename(cd string) string {
 	return ""
 }
 
+func (e *TurboEngine) waitForOrigin() error {
+	for {
+		e.mu.Lock()
+		until := e.originCooldownUntil
+		e.mu.Unlock()
+		delay := time.Until(time.UnixMilli(until))
+		if delay <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-e.ctx.Done():
+			timer.Stop()
+			return e.ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (e *TurboEngine) lastWriteMs() *float64 {
+	micros := e.lastWriteMicros.Load()
+	if micros == 0 {
+		return nil
+	}
+	ms := float64(micros) / 1000
+	return &ms
+}
+
 func parseRetryAfter(val string, attempt int) time.Duration {
 	fallback := time.Duration(500*(attempt+1)) * time.Millisecond
 	val = strings.TrimSpace(val)
 	if val == "" {
 		return fallback
 	}
-	if sec, err := strconv.Atoi(val); err == nil && sec > 0 {
-		d := time.Duration(sec) * time.Second
-		if d > 5*time.Second {
-			return 5 * time.Second
-		}
-		return d
+	if sec, err := strconv.Atoi(val); err == nil && sec >= 0 {
+		return time.Duration(minInt(sec, 2147483)) * time.Second
 	}
 	if t, err := http.ParseTime(val); err == nil {
 		if d := time.Until(t); d > 0 {
-			if d > 5*time.Second {
-				return 5 * time.Second
+			if d > 2147483647*time.Millisecond {
+				return 2147483647 * time.Millisecond
 			}
 			return d
 		}
@@ -1412,6 +1444,9 @@ func (e *TurboEngine) startInitialRequest() (*http.Response, int64, context.Canc
 		initEnd = e.cfg.MaxBytesLimit - 1
 	}
 	for attempt := 0; attempt <= 3; attempt++ {
+		if err := e.waitForOrigin(); err != nil {
+			return nil, 0, nil, false, err
+		}
 		if e.ctx.Err() != nil {
 			return nil, 0, nil, false, e.ctx.Err()
 		}
@@ -1431,6 +1466,7 @@ func (e *TurboEngine) startInitialRequest() (*http.Response, int64, context.Canc
 		if err != nil {
 			reqCancel()
 			if attempt < 2 && e.ctx.Err() == nil {
+				e.retryEvents.Add(1)
 				time.Sleep(time.Duration(200*(attempt+1)) * time.Millisecond)
 				continue
 			}
@@ -1439,6 +1475,8 @@ func (e *TurboEngine) startInitialRequest() (*http.Response, int64, context.Canc
 
 		if (resp.StatusCode == 429 || resp.StatusCode == 503) && attempt < 3 {
 			wait := parseRetryAfter(resp.Header.Get("Retry-After"), attempt)
+			e.retryEvents.Add(1)
+			e.emitter.EmitProgress(OutEvent{Type: "origin-cooldown", FinalURL: resp.Request.URL.String(), CooldownUntil: time.Now().Add(wait).UnixMilli()})
 			_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 			_ = resp.Body.Close()
 			reqCancel()
@@ -1591,7 +1629,9 @@ func (e *TurboEngine) consumeStream(seg *Segment, resp *http.Response, wireEnd i
 			}
 			written += n
 		}
-		if e.cfg.AutoMax && time.Since(writeStarted) > 75*time.Millisecond {
+		writeTime := time.Since(writeStarted)
+		e.lastWriteMicros.Store(maxInt64(1, writeTime.Microseconds()))
+		if e.cfg.AutoMax && writeTime > 75*time.Millisecond {
 			e.slowWrites.Add(1)
 		}
 		newCommitted := coalesceOff + int64(len(coalesce))
@@ -1995,7 +2035,7 @@ func (e *TurboEngine) claimNextWorkLocked() (*Segment, bool) {
 		return nil, false
 	}
 	nowMs := time.Now().UnixMilli()
-	if nowMs < e.rateLimitUntilMs {
+	if nowMs < maxInt64(e.rateLimitUntilMs, e.originCooldownUntil) {
 		return nil, false
 	}
 	connBudget := minInt(e.connectionBudget, minInt(e.effectiveConns, e.admittedConns))
@@ -2211,6 +2251,7 @@ func (e *TurboEngine) finishSegment(seg *Segment, err error, statusCode int, ret
 	// Failure path: track retries, set non-blocking per-segment retryAfterMs so workers stay busy on other chunks!
 	seg.speedBps.Store(0)
 	seg.retries++
+	e.retryEvents.Add(1)
 	nowMs := time.Now().UnixMilli()
 	isRateLimit := statusCode == 429 || statusCode == 503
 	if isRateLimit {
@@ -2280,7 +2321,7 @@ type autoMaxSample struct {
 
 // tuneAutoMaxLocked admits more workers only while useful throughput improves.
 func (e *TurboEngine) tuneAutoMaxLocked(sample *autoMaxSample, now, bytes int64, limited bool) {
-	if now < e.rateLimitUntilMs {
+	if now < maxInt64(e.rateLimitUntilMs, e.originCooldownUntil) {
 		*sample = autoMaxSample{}
 		return
 	}
@@ -2324,6 +2365,7 @@ func (e *TurboEngine) tuneAutoMaxLocked(sample *autoMaxSample, now, bytes int64,
 		}
 		return
 	}
+	strongScaling := sample.baseline > 0 && rate >= sample.baseline*1.5 && count <= 32 && e.activeWorkers >= count
 	sample.baseline, sample.previous = rate, count
 	next := count + (count+1)/2
 	if count < 32 {
@@ -2331,6 +2373,10 @@ func (e *TurboEngine) tuneAutoMaxLocked(sample *autoMaxSample, now, bytes int64,
 	}
 	e.effectiveConns = minInt(cap, next)
 	e.connectionReason = "measuring"
+	if strongScaling {
+		e.effectiveConns = minInt(cap, count*3)
+		e.connectionReason = "parallel-scaling"
+	}
 }
 
 func (e *TurboEngine) startTelemetryAndWatchdog() func() {
@@ -2464,6 +2510,7 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 				effective := minInt(e.connectionBudget, minInt(e.effectiveConns, e.admittedConns))
 				reason := e.connectionReason
 				congested := e.lastCongestionMs > 0
+				cooldown := e.rateLimitUntilMs
 				// Periodically wake cond so tail-hedge idleMs/ETA thresholds or AIMD increases trigger promptly.
 				if e.activeWorkers < minInt(e.effectiveConns, e.admittedConns) && e.hasUnfinishedWorkLocked() {
 					e.cond.Broadcast()
@@ -2486,6 +2533,9 @@ func (e *TurboEngine) startTelemetryAndWatchdog() func() {
 					EffectiveConnections: effective,
 					ConnectionReason:     reason,
 					AutoCongested:        congested,
+					CooldownUntil:        cooldown,
+					RetryEvents:           e.retryEvents.Load(),
+					LastWriteMs:           e.lastWriteMs(),
 					PeakActiveWorkers:    int(e.peakActiveWorkers.Load()),
 					ReusedConns:          e.reusedConns.Load(),
 					HedgeWins:            e.hedgeWins.Load(),
@@ -2959,6 +3009,8 @@ func (e *TurboEngine) Run() int {
 
 		AutoVerifiedConnections: e.autoVerifiedConnections,
 		AutoCongested:           e.lastCongestionMs > 0,
+		RetryEvents:             e.retryEvents.Load(),
+		LastWriteMs:             e.lastWriteMs(),
 	})
 	return 0
 }
@@ -3044,6 +3096,10 @@ func main() {
 							eng.cond.Broadcast()
 							eng.mu.Unlock()
 						}
+					case "origin-cooldown":
+						eng.mu.Lock()
+						eng.originCooldownUntil = maxInt64(eng.originCooldownUntil, cmd.Bps)
+						eng.mu.Unlock()
 					case "pause":
 						eng.mu.Lock()
 						eng.pausedRequested = true

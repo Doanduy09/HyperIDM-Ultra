@@ -1553,6 +1553,8 @@
           <button class="btn-std" onclick="dialogJobAction('open-file')">🚀 Mở tệp</button>
           <button class="btn-std" onclick="dialogJobAction('open-folder')">📂 Mở thư mục</button>
           <button class="btn-std" onclick="dialogRefreshUrl()">🔄 Đổi Link Mới</button>
+          <button class="btn-std" onclick="downloadJobReport()">Xuất báo cáo</button>
+          <button class="btn-std" id="dlgPriorityBtn" onclick="toggleJobPriority()">Ưu tiên tải</button>
           <button class="btn-std" onclick="dialogRestartJob()">🔁 Tải lại từ đầu</button>
         </div>
         <div style="display:flex; gap:6px;">
@@ -1599,7 +1601,7 @@
           </div>
           <div class="form-row">
             <label>Thư mục lưu trữ (Mặc định = Tự phân loại):</label>
-            <input type="text" id="modalSaveDirInput" placeholder="Thư mục lưu mặc định" oninput="modalDirEdited=true" />
+            <input type="text" id="modalSaveDirInput" placeholder="Thư mục lưu mặc định" oninput="modalDirEdited=true; scheduleModalProbe()" />
           </div>
         </div>
         <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; align-items:end;">
@@ -1610,6 +1612,7 @@
           <div class="form-row">
             <label>Mã băm SHA-256 / SHA-1 / MD5 (Tùy chọn):</label>
             <input type="text" id="modalHashInput" placeholder="Tự động đối chiếu khi tải xong" />
+            <label><input type="checkbox" id="modalReuseVerified" /> Mở tệp đã tải nếu trùng SHA-256</label>
           </div>
         </div>
       </div>
@@ -1632,7 +1635,7 @@
       </div>
       <div class="dialog-body">
         <div class="form-row">
-          <label>Danh sách URL (Mỗi dòng 1 link hoặc dùng ký hiệu mẫu như <code>https://cdn.com/part[01-10].zip</code>):</label>
+          <label>Danh sách URL hoặc gói tải JSON (Mỗi dòng 1 link hoặc dùng ký hiệu mẫu như <code>https://cdn.com/part[01-10].zip</code>):</label>
           <textarea id="batchUrlsInput" rows="6" placeholder="https://example.com/file1.zip&#10;https://example.com/file2.zip"></textarea>
         </div>
         <div class="form-row">
@@ -2164,7 +2167,8 @@
         }
 
         const lastTry = formatLastTryTime(job.lastTryTime || job.endTime);
-        const statusLabel = job.recoveryAt ? 'Đang chờ thử lại' : (statusVi[job.status] || job.status);
+        const statusLabel = job.recoveryAt ? (job.recoveryReason === 'storage' ? 'Chờ ổ đĩa' : 'Đang chờ thử lại')
+          : job.originCooldownUntil ? 'Chờ máy chủ' : (statusVi[job.status] || job.status);
         const safeStatusLabel = escapeHtml(statusLabel);
         const safeChkText = escapeHtml(chkText);
         const safeChkTitle = escapeHtml(chkTitle);
@@ -2429,8 +2433,9 @@
       document.getElementById('dlgUrl').textContent = job.finalUrl || job.url;
       document.getElementById('dlgFileName').textContent = `${job.fileName} (${job.saveDir || defaultSaveDir})`;
       document.getElementById('dlgStatus').textContent = job.recoveryAt
-        ? 'Tự thử lại lúc ' + new Date(job.recoveryAt).toLocaleTimeString('vi-VN')
-        : (statusMap[job.status] || job.status);
+        ? (job.recoveryReason === 'storage' ? 'Chờ ổ đĩa · kiểm tra lúc ' : 'Tự thử lại lúc ') + new Date(job.recoveryAt).toLocaleTimeString('vi-VN')
+        : job.originCooldownUntil ? 'Chờ máy chủ đến ' + new Date(job.originCooldownUntil).toLocaleTimeString('vi-VN')
+          : (statusMap[job.status] || job.status);
       document.getElementById('dlgTotalSize').textContent = job.totalBytes > 0 ? formatBytes(job.totalBytes) : 'Đang xác định...';
       document.getElementById('dlgDownloaded').textContent = `${formatBytes(job.downloadedBytes)} (${pct}%)`;
 
@@ -2442,6 +2447,7 @@
       const segs = job.segments || [];
       const connectionReasons = {
         'known-origin': 'Đang dùng số kết nối đã đo cho máy chủ này',
+        'parallel-scaling': 'Nguồn tăng tốc rõ khi mở thêm kết nối',
         measuring: 'Đang đo để chọn số luồng', 'throughput-plateau': 'Tăng luồng không tăng tốc',
         'disk-backpressure': 'Ổ đĩa đang ghi chậm', 'server-cooldown': 'Chờ máy chủ',
         'shared-budget': 'Chia kết nối cho các tệp cùng máy chủ', 'connection-cap': 'Đã đạt trần luồng',
@@ -2490,8 +2496,11 @@
         `;
       }).join('');
 
+      const priorityBtn = document.getElementById('dlgPriorityBtn');
+      priorityBtn.hidden = job.connectionMode !== 'auto' || job.status === 'completed';
+      priorityBtn.textContent = job.priority === 'high' ? 'Bỏ ưu tiên' : 'Ưu tiên tải';
       const prBtn = document.getElementById('dlgPauseResumeBtn');
-      const isPausable = job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing';
+      const isPausable = job.recoveryAt || job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing';
       if (job.status === 'completed') {
         prBtn.textContent = '📂 Mở thư mục';
       } else if (isPausable) {
@@ -2501,12 +2510,35 @@
       }
     }
 
+    async function toggleJobPriority() {
+      const job = currentJobs.find(j => j.id === activeDialogJobId);
+      if (!job) return;
+      const res = await apiFetch('/api/jobs/' + encodeURIComponent(job.id) + '/priority', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ priority: job.priority === 'high' ? 'normal' : 'high' })
+      });
+      if (!res.ok) alert((await res.json().catch(() => ({}))).error || 'Không đổi được mức ưu tiên');
+    }
+
+    async function downloadJobReport() {
+      const id = activeDialogJobId;
+      if (!id) return;
+      const res = await apiFetch('/api/jobs/' + encodeURIComponent(id) + '/report');
+      if (!res.ok) { alert('Không xuất được báo cáo tải'); return; }
+      const url = URL.createObjectURL(new Blob([JSON.stringify(await res.json(), null, 2)], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'duytai-report.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
     async function dialogTogglePauseResume() {
       const job = currentJobs.find(j => j.id === activeDialogJobId);
       if (!job) return;
       if (job.status === 'completed') {
         await jobAction(job.id, 'open-folder');
-      } else if (job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing') {
+      } else if (job.recoveryAt || job.status === 'downloading' || job.status === 'probing' || job.status === 'resolving' || job.status === 'muxing') {
         await jobAction(job.id, 'pause');
       } else {
         await jobAction(job.id, 'resume');
@@ -2882,13 +2914,13 @@
       }
       const url = (document.getElementById('modalUrlInput').value || '').trim();
       const hintEl = document.getElementById('modalProbeHint');
-      if (!isVideoPlatformUrl(url)) {
-        modalProbeSeq++;
+      modalProbeSeq++;
+      if (!/^https?:\/\/[^\s]+$/i.test(url)) {
         if (hintEl) hintEl.textContent = '';
         populateQualitySelect(document.getElementById('modalVideoQualitySelect'), null, true);
         return;
       }
-      if (hintEl) hintEl.textContent = '⏳ Đang kiểm tra các mức chất lượng (HD/Full HD/2K/4K/8K/12K) từ YouTube...';
+      if (hintEl) hintEl.textContent = 'Đang kiểm tra thông tin tệp và ổ đích…';
       if (immediate) {
         probeModalUrl(url);
       } else {
@@ -2903,7 +2935,11 @@
         const res = await apiFetch('/api/probe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url })
+          body: JSON.stringify({
+            url,
+            saveDir: modalDirEdited ? document.getElementById('modalSaveDirInput').value.trim() : undefined,
+            headers: pendingInterceptMeta?.headers, headersOrigin: pendingInterceptMeta?.headersOrigin
+          })
         });
         if (!res.ok) throw new Error('Probe failed');
         const info = await res.json();
@@ -2917,14 +2953,17 @@
           populateQualitySelect(document.getElementById('modalVideoQualitySelect'), info.qualities, true);
         }
         if (hintEl) {
-          const maxTag = info.maxHeight ? ` • Cao nhất: ${info.maxHeight}p` : '';
-          hintEl.textContent = info.title
-            ? `✅ ${info.title}${maxTag}`
-            : '✅ Đã nhận diện luồng YouTube đa chất lượng';
+          const range = info.acceptRanges ? 'Hỗ trợ tải tiếp' : 'Nguồn chưa xác nhận hỗ trợ tải tiếp';
+          const space = info.storage?.state === 'insufficient' ? 'Ổ đích không đủ chỗ'
+            : info.storage?.state === 'unavailable' ? 'Ổ đích chưa sẵn sàng'
+            : Number.isFinite(info.storage?.availableBytes) ? 'Còn ' + formatBytes(info.storage.availableBytes) : 'Chưa đo được dung lượng trống';
+          hintEl.textContent = [info.title || info.fileName,
+            info.totalBytes > 0 ? formatBytes(info.totalBytes) : 'Chưa biết kích thước',
+            range, info.maxHeight ? 'Cao nhất ' + info.maxHeight + 'p' : '', space].filter(Boolean).join(' · ');
         }
       } catch {
         if (seq === modalProbeSeq && hintEl) {
-          hintEl.textContent = 'ℹ Không lấy được kích thước trước — vẫn có thể chọn độ phân giải và tải ngay.';
+          hintEl.textContent = 'Chưa kiểm tra được nguồn. Nếu link cần đăng nhập, dùng link đã bắt từ trình duyệt.';
         }
       }
     }
@@ -2959,9 +2998,7 @@
           }
         } catch {}
       }
-      if (isVideoPlatformUrl(urlField.value.trim())) {
-        scheduleModalProbe(true);
-      }
+      scheduleModalProbe(true);
       urlField.focus();
     }
 
@@ -2979,6 +3016,7 @@
       const saveDir = (modalDirEdited && rawSaveDir && rawSaveDir !== defaultSaveDir) ? rawSaveDir : undefined;
       const cookieRaw = document.getElementById('modalCookieInput').value.trim();
       const expectedHash = document.getElementById('modalHashInput').value.trim();
+      const reuseVerified = document.getElementById('modalReuseVerified').checked;
       const headers = (pendingInterceptMeta && pendingInterceptMeta.headers && typeof pendingInterceptMeta.headers === 'object')
         ? { ...pendingInterceptMeta.headers }
         : {};
@@ -2998,10 +3036,11 @@
       document.getElementById('modalFileNameInput').value = '';
       document.getElementById('modalCookieInput').value = '';
       document.getElementById('modalHashInput').value = '';
+      document.getElementById('modalReuseVerified').checked = false;
       const hintEl = document.getElementById('modalProbeHint');
       if (hintEl) hintEl.textContent = '';
       closeModal('addUrlModalBackdrop');
-      const jobPayload = { url, fileName, ...connection, videoQuality, headers, expectedHash, autoCategory: !saveDir };
+      const jobPayload = { url, fileName, ...connection, videoQuality, headers, expectedHash, reuseVerified, autoCategory: !saveDir };
       if (saveDir) jobPayload.saveDir = saveDir;
       if (headersOrigin) jobPayload.headersOrigin = headersOrigin;
       await createJob(jobPayload);
@@ -3015,11 +3054,19 @@
       const text = document.getElementById('batchUrlsInput').value.trim();
       if (!text) return;
       const connection = selectedConnection('batchConnSelect');
-      await apiFetch('/api/batch', {
+      let pack;
+      if (text.startsWith('{')) {
+        try { pack = JSON.parse(text); } catch { alert('Gói tải JSON chưa hợp lệ'); return; }
+      }
+      const response = await apiFetch(pack ? '/api/download-packs' : '/api/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, ...connection })
+        body: JSON.stringify(pack ? { pack, ...connection } : { text, ...connection })
       });
+      if (!response.ok) {
+        alert((await response.json().catch(() => ({}))).error || 'Không thêm được vào hàng đợi');
+        return;
+      }
       document.getElementById('batchUrlsInput').value = '';
       closeModal('batchModalBackdrop');
     }

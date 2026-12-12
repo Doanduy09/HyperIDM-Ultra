@@ -76,11 +76,71 @@ test('Network recovery preserves a changed partial file and respects a manual st
   assert.equal(pending.recoveryAt, null);
 });
 
-test('Unverified partial files and non-network failures never schedule a retry', () => {
-  for (const options of [{ etag: 'W/"release-1"' }, { error: 'HTTP 403 Forbidden' }, { error: 'ENOSPC: disk full' }]) {
+test('Unverified partial files and permanent failures never schedule a retry', () => {
+  for (const options of [{ etag: 'W/"release-1"' }, { error: 'HTTP 403 Forbidden' }, { error: 'EACCES: permission denied' }]) {
     const job = partialJob(options);
     attachNetworkRecovery(job, () => true, [5]);
     job.emit('update');
     assert.equal(job.recoveryAt, undefined);
   }
+});
+
+test('Retry-After accepts seconds and date values and priority keeps a minimum for other jobs', () => {
+  const { retryDelay, allocateConnections } = require('../download-policies');
+  const now = Date.parse('Sat, 12 Dec 2026 02:00:00 GMT');
+  assert.equal(retryDelay('120', 500, now), 120000);
+  assert.equal(retryDelay('Sat, 12 Dec 2026 02:00:15 GMT', 500, now), 15000);
+  assert.equal(retryDelay('invalid', 500, now), 500);
+  assert.deepEqual(allocateConnections([{ priority: 'high' }, {}, {}], 10), [5, 3, 2]);
+  assert.deepEqual(allocateConnections([{ priority: 'high' }, {}], 1), [1, 1]);
+});
+
+test('Storage recovery waits for available capacity and can be stopped', async () => {
+  const job = partialJob({
+    error: 'ENOSPC: no space left on device',
+    saveDir: 'testing',
+    downloadedBytes: 0
+  });
+  let observations = 0;
+  const start = once(job, 'started');
+  attachNetworkRecovery(job, () => true, [5, 5], async () => ({
+    state: ++observations === 1 ? 'insufficient' : 'ready',
+    availableBytes: 0
+  }));
+  job.emit('update');
+  assert.equal(job.recoveryReason, 'storage');
+  await Promise.race([start, delay(1000).then(() => { throw Error('Disk recovery never started'); })]);
+  assert.equal(observations, 2);
+  assert.equal(job.recoveryReason, null);
+});
+
+test('Download report exports measured numbers and no URL, headers or paths', () => {
+  const { buildDownloadReport } = require('../download-policies');
+  const job = partialJob({ transportProtocol: 'HTTP/2.0', retryEvents: 4, diskWriteLatencyMs: 0.5 });
+  job.idmChecksum = { status: 'ok', actual: 'private-checksum-value' };
+  job.toJSON = () => ({
+    status: 'error', engineUsed: 'go', connectionMode: 'auto', connectionReason: 'server-cooldown',
+    acceptRanges: true, totalBytes: 100, downloadedBytes: 30, speedHistory: [{ t: 10, speedBps: 10 }],
+    finalUrl: 'https://example.test/signed?token=abc', filePath: 'C:/private/archive.zip', headers: { authorization: 'token' }
+  });
+  const report = buildDownloadReport(job);
+  assert.equal(report.protocol, 'HTTP/2.0');
+  assert.equal(report.retryEvents, 4);
+  assert.equal(report.checksum, 'ok');
+  assert.doesNotMatch(JSON.stringify(report), /example\.test|private|authorization|token/);
+});
+
+test('Download packs retain independent SHA-256 values and validate each entry before enqueue', () => {
+  const { parseDownloadPack } = require('../download-policies');
+  const input = { version: 1, name: 'Firmware test', files: [
+    { url: 'https://example.test/a.bin#ignore', fileName: 'a.bin', sha256: 'a'.repeat(64) },
+    { url: 'https://example.test/b.bin', fileName: 'b.bin', sha256: 'b'.repeat(64) }
+  ] };
+  const result = parseDownloadPack(input);
+  assert.deepEqual(result.files.map(file => file.expectedHash), ['a'.repeat(64), 'b'.repeat(64)]);
+  assert.equal(result.files[0].url, 'https://example.test/a.bin');
+  assert.throws(() => parseDownloadPack({ ...input, name: '../escape' }), /thư mục/);
+  assert.throws(() => parseDownloadPack({ ...input, files: [input.files[0], { ...input.files[0], url: 'https://example.test/a.bin#other' }] }), /trùng/);
+  assert.throws(() => parseDownloadPack({ ...input, files: [{ url: 'https://name:password@example.test/path' }] }), /URL/);
+  assert.throws(() => parseDownloadPack({ ...input, files: [{ url: 'https://example.test/path', sha256: 'a' }] }), /SHA-256/);
 });

@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
-const { OriginProfiles, attachNetworkRecovery, canResumePartial } = require('./download-policies');
+const { OriginProfiles, attachNetworkRecovery, canResumePartial, inspectStorage, allocateConnections, buildDownloadReport, parseDownloadPack } = require('./download-policies');
 const { version: APP_VERSION } = require('./package.json');
 const { DownloadJob, isGenericFileName, extractGoogleDriveFileId, parseGoogleDriveFolder, CloudResolver } = require('./engine');
 const idmFeatures = require('./idm-features');
@@ -51,9 +51,30 @@ function currentNetworkKey() {
   return networkKey;
 }
 const originProfiles = new OriginProfiles(currentNetworkKey);
+const originCooldowns = new Map();
+
+function getOriginCooldown(url) {
+  const until = originCooldowns.get(safeUrlOrigin(url)) || 0;
+  return until > Date.now() ? until : 0;
+}
+
+function noteOriginCooldown(url, until) {
+  const origin = safeUrlOrigin(url);
+  if (!origin || !Number.isFinite(until) || until <= Math.max(Date.now(), getOriginCooldown(url))) return;
+  if (originCooldowns.size >= 256 && !originCooldowns.has(origin)) {
+    originCooldowns.delete(originCooldowns.keys().next().value);
+  }
+  originCooldowns.set(origin, until);
+  for (const job of jobs.values()) {
+    if (['probing', 'resolving', 'downloading'].includes(job.status)) job.setOriginCooldown(url, until);
+  }
+  broadcastState(false);
+}
 
 function distributeConnectionBudgets() {
   const origins = new Map();
+  const now = Date.now();
+  for (const [origin, until] of originCooldowns) if (until <= now) originCooldowns.delete(origin);
   for (const job of jobs.values()) {
     if (!['probing', 'resolving', 'downloading'].includes(job.status)) continue;
     const origin = safeUrlOrigin(job.finalUrl || job.url);
@@ -68,8 +89,8 @@ function distributeConnectionBudgets() {
   }
   for (const { automatic, manual } of origins.values()) {
     if (!automatic.length) continue;
-    const share = Math.max(1, Math.floor((128 - manual) / automatic.length));
-    for (const job of automatic) job.setConnectionBudget(share);
+    const caps = allocateConnections(automatic, 128 - manual);
+    automatic.forEach((job, index) => job.setConnectionBudget(caps[index]));
   }
 }
 
@@ -178,9 +199,11 @@ function createAndRegisterJob(opts, startImmediately = true) {
     headers: safeHeaders,
     headersOrigin: safeUrlOrigin(targetUrl),
     videoQuality: opts.videoQuality || 'best',
-    allowInsecureTls: Boolean(opts.allowInsecureTls)
+    allowInsecureTls: Boolean(opts.allowInsecureTls),
+    enforceSafeUrl: opts.enforceSafeUrl === true
   });
 
+  job.priority = opts.priority === 'high' && job.autoMax ? 'high' : 'normal';
   attachJobEvents(job);
   idmFeatures.attachIdmFeatures(job, {
     baseDir: DEFAULT_SAVE_DIR,
@@ -404,6 +427,10 @@ async function loadHistory() {
             headers: item.headers || {},
             videoQuality: item.videoQuality || 'best'
           });
+          job.priority = item.priority === 'high' && job.autoMax ? 'high' : 'normal';
+          job.retryEvents = Number.isFinite(item.retryEvents) ? item.retryEvents : null;
+          job.diskWriteLatencyMs = Number.isFinite(item.diskWriteLatencyMs) ? item.diskWriteLatencyMs : null;
+          job.transportProtocol = typeof item.transportProtocol === 'string' ? item.transportProtocol : '';
           job.finalUrl = item.finalUrl || item.url;
           job.resolverType = item.resolverType || (job._isYouTubeOrMediaUrl(job.url || '') ? 'youtube' : (job._isIpswMeUrl(job.url || '') ? 'ipsw' : 'direct'));
           job.expectedSha1 = item.expectedSha1 || '';
@@ -411,7 +438,8 @@ async function loadHistory() {
           job.stateFilePath = `${job.filePath}.hyper.json`;
           job.isLocalOnly = /^file:\/\//i.test(job.url || '');
           job.error = item.error || null;
-          job.status = ['downloading', 'probing', 'resolving', 'muxing'].includes(item.status) ? 'paused' : (item.status || 'paused');
+          job.status = (item.resumeAfterRestart && item.status === 'error') || ['downloading', 'probing', 'resolving', 'muxing'].includes(item.status)
+            ? 'paused' : (item.status || 'paused');
           job.totalBytes = item.totalBytes || 0;
           job.probeTotalBytes = item.probeTotalBytes || 0;
           job.downloadedBytes = item.downloadedBytes || 0;
@@ -618,7 +646,7 @@ async function syncExistingDownloads() {
 function serializeJobsForHistory() {
   return Array.from(jobs.values()).map((j) => {
     const dto = j.toJSON();
-    if (resumeAfterRestart.has(j) && canResumePartial(j)) dto.resumeAfterRestart = true;
+    if ((resumeAfterRestart.has(j) || j.recoveryReason === 'storage' && j.recoveryAt != null) && canResumePartial(j)) dto.resumeAfterRestart = true;
     const hasDiskJournal = Boolean(j.stateFilePath && (fs.existsSync(j.stateFilePath) || fs.existsSync(`${j.stateFilePath}.tmp`)));
     if ((dto.status === 'completed' || dto.segmentsSummarized || hasDiskJournal) && Array.isArray(dto.segments) && dto.segments.length > 0) {
       dto.segments = [];
@@ -725,6 +753,8 @@ function broadcastState(immediate = false) {
 }
 
 function attachJobEvents(job) {
+  job.getOriginCooldown = getOriginCooldown;
+  job.on('origin-cooldown', noteOriginCooldown);
   job.originProfiles = {
     get: (url) => originProfiles.get(url),
     context: currentNetworkKey,
@@ -1021,6 +1051,13 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, job: job.toJSON() }, req);
   }
 
+  const reportMatch = /^\/api\/jobs\/([A-Za-z0-9_-]+)\/report$/.exec(pathname);
+  if (reportMatch && req.method === 'GET') {
+    const job = jobs.get(reportMatch[1]);
+    if (!job) return sendJson(res, 404, { error: 'Không tìm thấy tác vụ tải' }, req);
+    return sendJson(res, 200, { appVersion: APP_VERSION, ...buildDownloadReport(job) }, req);
+  }
+
   if (pathname === '/api/jobs' && req.method === 'GET') {
     return sendJson(res, 200, {
       version: APP_VERSION,
@@ -1040,8 +1077,20 @@ const server = http.createServer(async (req, res) => {
       }
       const rawUrl = body.url.trim();
 
-      // Smart Deduplication: If exact completed file exists on disk, return instantly without re-downloading
-      if (!body.forceNew) {
+      const requestedDigest = String(body.expectedHash || '').trim().toLowerCase().replace(/^sha-?256[:=]\s*/, '');
+      const expectedSha256 = /^[a-f0-9]{64}$/.test(requestedDigest) ? requestedDigest : '';
+      if (!body.forceNew && body.reuseVerified === true && expectedSha256) {
+        for (const previous of jobs.values()) {
+          if (previous.status !== 'completed' || !previous.filePath || previous.idmChecksum?.actual?.toLowerCase() !== expectedSha256) continue;
+          const hashes = await idmFeatures.hashFile(previous.filePath, ['sha256']).catch(() => null);
+          if (hashes?.sha256 === expectedSha256) {
+            return sendJson(res, 200, { ...previous.toJSON(), deduplicated: true, reusedBySha256: true }, req);
+          }
+        }
+      }
+
+      // A new expected digest must be verified before reusing a download.
+      if (!body.forceNew && !body.expectedHash) {
         for (const existingJob of jobs.values()) {
           if (existingJob.url === rawUrl && existingJob.status === 'completed' && existingJob.filePath && fs.existsSync(existingJob.filePath)) {
             return sendJson(res, 200, { ...existingJob.toJSON(), deduplicated: true }, req);
@@ -1089,12 +1138,15 @@ const server = http.createServer(async (req, res) => {
       if (!isBenchUrl) {
         await idmFeatures.assertSafeRemoteUrl(rawUrl);
       }
+      const saveDir = validateSaveDir(body.saveDir, DEFAULT_SAVE_DIR);
       const tmpJob = new DownloadJob({
         url: rawUrl,
-        saveDir: DEFAULT_SAVE_DIR,
-        headers: body.headers || {},
+        saveDir,
+        headers: stripCrossOriginSensitiveHeaders(body.headers || {}, body.headersOrigin || rawUrl, rawUrl),
         enforceSafeUrl: !isBenchUrl
       });
+      tmpJob.getOriginCooldown = getOriginCooldown;
+      tmpJob.on('origin-cooldown', noteOriginCooldown);
       let targetUrl = rawUrl;
       let resolvedName = '';
       if (/^https?:\/\/(?:www\.)?ipsw\.me\/download\//i.test(rawUrl)) {
@@ -1115,6 +1167,7 @@ const server = http.createServer(async (req, res) => {
           acceptRanges: true,
           resolverType: 'youtube',
           category: cat,
+          storage: await inspectStorage(body.saveDir ? saveDir : path.join(saveDir, cat), (ytMeta && ytMeta.totalBytes) || 0),
           isZip: false
         }, req);
       } else {
@@ -1142,6 +1195,7 @@ const server = http.createServer(async (req, res) => {
         acceptRanges: Boolean(meta.acceptRanges),
         etag: meta.etag || '',
         category,
+        storage: await inspectStorage(body.saveDir ? saveDir : idmFeatures.categorizeSaveDir(saveDir, meta.finalUrl || rawUrl, fileName), meta.totalBytes || 0),
         isZip
       }, req);
     } catch (e) {
@@ -1231,6 +1285,23 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Batch Queue Endpoint
+  if (pathname === '/api/download-packs' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const pack = parseDownloadPack(body.pack);
+      const saveDir = path.join(DEFAULT_SAVE_DIR, pack.name);
+      const queued = batchQueue.addEntries(pack.files.map(({ url, fileName, expectedHash }) => ({
+        url, opts: { fileName, expectedHash, saveDir, autoCategory: false, enforceSafeUrl: true,
+          connectionMode: body.connectionMode, maxConnections: body.maxConnections }
+      })));
+      broadcastState(true);
+      scheduleSaveHistory(true);
+      return sendJson(res, 201, { ok: true, name: pack.name, queued: queued.length }, req);
+    } catch (error) {
+      return sendJson(res, 400, { error: error.message }, req);
+    }
+  }
+
   if (pathname === '/api/batch' && req.method === 'POST') {
     try {
       const body = await readJsonBody(req);
@@ -1422,13 +1493,22 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  const actionMatch = /^\/api\/jobs\/([^/]+)\/(pause|resume|restart|open-folder|open-file|refresh-url|antivirus-scan|checksum)$/.exec(pathname);
+  const actionMatch = /^\/api\/jobs\/([^/]+)\/(pause|resume|restart|open-folder|open-file|refresh-url|antivirus-scan|checksum|priority)$/.exec(pathname);
   if (actionMatch && req.method === 'POST') {
     const id = decodeURIComponent(actionMatch[1]);
     const action = actionMatch[2];
     const job = jobs.get(id);
     if (!job) return sendJson(res, 404, { error: 'Không tìm thấy tác vụ tải' }, req);
 
+    if (action === 'priority') {
+      if (!job.autoMax) return sendJson(res, 409, { error: 'Ưu tiên kết nối áp dụng cho lượt tải Auto Max' }, req);
+      const body = await readJsonBody(req).catch(() => ({}));
+      if (!['high', 'normal'].includes(body.priority)) return sendJson(res, 400, { error: 'Mức ưu tiên không hợp lệ' }, req);
+      job.priority = body.priority;
+      distributeConnectionBudgets();
+      job.emit('update', job.toJSON());
+      return sendJson(res, 200, job.toJSON(), req);
+    }
     if (action === 'pause') {
       resumeAfterRestart.delete(job);
       if (job.recoveryAt != null && job.status === 'error') job.status = 'paused';

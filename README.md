@@ -127,6 +127,22 @@ Giải nén bản thử nghiệm có Go Turbo, mở PowerShell trong thư mục 
 
 Bản desktop tự thử lại lỗi kết nối tạm thời với thời gian chờ tăng dần. Nếu đã tải một phần, nguồn phải còn hỗ trợ Range, khớp kích thước và ETag mạnh trước khi tự nối tiếp. Khi mở lại ứng dụng, các lượt tải đang chạy lúc chương trình dừng được kiểm tra và tải tiếp nếu nhật ký trên đĩa còn hợp lệ. Nút **Tạm dừng** dừng cả lượt tự thử lại.
 
+### Tiện ích tải trên desktop
+
+- Hộp thoại thêm URL hiển thị tên, kích thước, khả năng tải tiếp và dung lượng còn trống trên ổ đích khi đo được. Chọn dùng lại tệp đã tải nếu cung cấp SHA-256 để DuyTai kiểm tra lại tệp cũ trước khi mở.
+- **Ưu tiên tải** chia thêm kết nối cho lượt Auto Max cùng máy chủ. Các lượt cùng nguồn chia sẻ thời gian chờ khi máy chủ trả HTTP 429 hoặc 503.
+- Lỗi ổ đĩa tạm thời chuyển lượt tải sang chờ. DuyTai kiểm tra ổ, dữ liệu đã ghi và nguồn trước khi thử lại.
+- **Xuất báo cáo** trong hộp tiến trình lưu tốc độ, số lần lỗi dẫn tới thử lại, engine, kết nối và tình trạng xác minh. Báo cáo không chứa URL, header xác thực, tên hoặc đường dẫn tệp.
+
+### Gói tải theo dự án
+
+Dán gói JSON vào hộp tải hàng loạt. Tệp lưu vào thư mục mang tên gói trong thư mục tải mặc định. Trường SHA-256 là tùy chọn và nhận 64 ký tự hex.
+
+```json
+{"version":1,"name":"Cuu ho OpenWrt","files":[{"url":"https://example.com/firmware.bin","fileName":"firmware.bin"}]}
+```
+
+
 ### Đo tốc độ Auto Max
 
 Chạy `node scripts/bench-auto.mjs` để so sánh Auto Max với cấu hình 4 và 128 kết nối cố định trên máy chủ thử nghiệm nội bộ. Đặt `BENCH_ENGINE=go` để đo Go Turbo sau khi build binary. Trên Windows có thể đặt thêm `BENCH_IDM_EXE` trỏ tới `IDMan.exe` để đo IDM trên cùng nguồn. `BENCH_ROUNDS` đặt số lượt, `BENCH_MIB` đặt cỡ tệp và `BENCH_WARM_START=16` mô phỏng một hồ sơ đã học 16 kết nối. Báo cáo ghi tốc độ trung bình, số kết nối hoạt động cao nhất, lượng dữ liệu gửi qua kết nối dự phòng và kiểm tra SHA-256 của tệp. Tốc độ thực tế còn phụ thuộc vào nguồn tải, đường truyền và ổ ghi.

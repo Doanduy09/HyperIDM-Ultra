@@ -578,7 +578,11 @@ class DownloadQueue {
 
   add(urlsOrText, opts = {}) {
     const urls = Array.isArray(urlsOrText) ? urlsOrText : expandBatchPattern(urlsOrText);
-    const jobs = urls.map(u => this.createJob(u, opts));
+    return this.addEntries(urls.map(url => ({ url, opts })));
+  }
+
+  addEntries(entries) {
+    const jobs = entries.map(({ url, opts }) => this.createJob(url, opts));
     this.pending.push(...jobs);
     this._drain();
     return jobs;

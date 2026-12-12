@@ -7,6 +7,7 @@ const fs = require('fs');
 const fsp = require('fs').promises;
 const os = require('os');
 const path = require('path');
+const { retryDelay, isStorageError } = require('./download-policies');
 const { EventEmitter } = require('events');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
@@ -714,6 +715,9 @@ class DownloadJob extends EventEmitter {
       : this.segments;
     const liveWorkers = this._nativeTurboProc ? this._nativeActiveWorkers : this.activeWorkers.size;
     this._noteActiveWorkers(liveWorkers);
+    const jobUrl = this.finalUrl || this.url;
+    const localCooldown = safeUrlOrigin(jobUrl) === this._originCooldownKey ? this.originCooldownUntil : 0;
+    const cooldownUntil = Math.max(this.getOriginCooldown?.(jobUrl) || 0, localCooldown || 0);
     return {
       id: this.id,
       url: this.url,
@@ -733,6 +737,12 @@ class DownloadJob extends EventEmitter {
       engineUsed: this.engineUsed,
       connectionReason: this.connectionReason,
       recoveryAt: this.recoveryAt ?? null,
+      recoveryReason: this.recoveryReason ?? null,
+      priority: this.priority || 'normal',
+      retryEvents: this.retryEvents ?? null,
+      diskWriteLatencyMs: this.diskWriteLatencyMs ?? null,
+      transportProtocol: this.transportProtocol || '',
+      originCooldownUntil: ['probing', 'resolving', 'downloading'].includes(this.status) && cooldownUntil > Date.now() ? cooldownUntil : null,
       effectiveMaxConnections: Math.min(this.effectiveMaxConnections || this.maxConnections, this.connectionBudget, this._admittedConnections || this.maxConnections),
       admittedConnections: this._admittedConnections || this.maxConnections,
       videoQuality: this.videoQuality,
@@ -803,6 +813,10 @@ class DownloadJob extends EventEmitter {
     const epoch = ++this._runEpoch;
     this.error = null;
     this._autoVerifiedConnections = 0;
+    this.retryEvents = 0;
+    this.diskWriteLatencyMs = null;
+    this.originCooldownUntil = 0;
+    this.transportProtocol = '';
     this._autoProfileContext = this.originProfiles?.context?.();
     this._autoCongested = false;
     this._rateLimitUntil = 0;
@@ -905,7 +919,9 @@ class DownloadJob extends EventEmitter {
       // Fast Path (Option 2): Delegate direct HTTP/HTTPS downloads to Native Go Data-Plane (HTTP/2 + zero-tax Conn #1)
       this.engineUsed = 'js';
       if (!this._isHlsManifestUrl(this.finalUrl || this.url) && findNativeTurboBinary()) {
-        const handledByNative = await this._executeNativeTurboPipeline(epoch);
+        await this._waitForOrigin(this.finalUrl || this.url, epoch);
+      if (epoch !== this._runEpoch) return;
+      const handledByNative = await this._executeNativeTurboPipeline(epoch);
         if (handledByNative || epoch !== this._runEpoch) return;
         this.engineUsed = 'js';
       }
@@ -1062,6 +1078,48 @@ class DownloadJob extends EventEmitter {
     }
   }
 
+  setOriginCooldown(url, until) {
+    const origin = safeUrlOrigin(url);
+    if (!origin || origin !== safeUrlOrigin(this.finalUrl || this.url) ||
+        (this._originCooldownKey === origin && until <= (this.originCooldownUntil || 0))) return;
+    this._originCooldownKey = origin;
+    this.originCooldownUntil = until;
+    const stdin = this._nativeTurboProc?.stdin;
+    if (stdin?.writable && !stdin.destroyed) {
+      try { stdin.write(JSON.stringify({ cmd: 'origin-cooldown', bps: until }) + '\n'); } catch {}
+    }
+  }
+
+  _recordOriginCooldown(url, until) {
+    if (!Number.isFinite(until) || until <= Date.now()) return;
+    this.setOriginCooldown(url, until);
+    this.emit('origin-cooldown', url, until);
+  }
+
+  async _waitForOrigin(url, epoch) {
+    let until = this.getOriginCooldown?.(url) || 0;
+    while (until > Date.now()) {
+      this.setOriginCooldown(url, until);
+      const finished = await this._sleepForProbe(until - Date.now());
+      if (!finished || epoch !== this._runEpoch || this.status === 'canceled') throw new Error('Probe aborted');
+      until = this.getOriginCooldown?.(url) || 0;
+    }
+  }
+
+  _sleepForProbe(ms) {
+    return new Promise((resolve) => {
+      const settle = (value) => {
+        clearTimeout(timer);
+        this._probeSleepCancels.delete(cancel);
+        resolve(value);
+      };
+      const cancel = () => settle(false);
+      const timer = setTimeout(() => settle(true), ms);
+      timer.unref?.();
+      this._probeSleepCancels.add(cancel);
+    });
+  }
+
   setConnectionBudget(value) {
     const cap = Math.max(1, Math.min(this.maxConnections, Math.floor(value) || this.maxConnections));
     if (cap === this.connectionBudget) return;
@@ -1144,6 +1202,7 @@ class DownloadJob extends EventEmitter {
       autoMax: this.autoMax,
       autoStartConnections: this._autoStartConnections(targetUrl),
       connectionBudget: this.connectionBudget,
+      initialOriginCooldown: this.getOriginCooldown?.(targetUrl) || 0,
       maxBytesLimit: this.maxBytesLimit || 0,
       headers: stripCrossOriginSensitiveHeaders(this.headers, this._headersOrigin, targetUrl),
       headersOrigin: this._headersOrigin || safeUrlOrigin(targetUrl),
@@ -1251,6 +1310,11 @@ class DownloadJob extends EventEmitter {
           return;
         }
 
+        if (ev.type === 'origin-cooldown' && epoch === this._runEpoch) {
+          this._recordOriginCooldown(ev.finalUrl || this.finalUrl || this.url, ev.cooldownUntil);
+          return;
+        }
+
         if (ev.type === 'progress') {
           if (epoch !== this._runEpoch || this.status !== 'downloading') return;
           if (typeof ev.downloadedBytes === 'number') this.downloadedBytes = ev.downloadedBytes;
@@ -1268,7 +1332,11 @@ class DownloadJob extends EventEmitter {
           }
           if (typeof ev.effectiveConnections === 'number') this.effectiveMaxConnections = ev.effectiveConnections;
           if (typeof ev.connectionReason === 'string') this.connectionReason = ev.connectionReason;
+          if (typeof ev.protocol === 'string' && ev.protocol) this.transportProtocol = ev.protocol;
+          if (typeof ev.retryEvents === 'number') this.retryEvents = ev.retryEvents;
+          if (typeof ev.lastWriteMs === 'number') this.diskWriteLatencyMs = ev.lastWriteMs;
           if (ev.autoCongested) this._noteAutoCongestion();
+          if (typeof ev.cooldownUntil === 'number') this._recordOriginCooldown(this.finalUrl || this.url, ev.cooldownUntil);
           if (typeof ev.peakActiveWorkers === 'number') {
             this.peakActiveWorkers = Math.max(this.peakActiveWorkers || 0, ev.peakActiveWorkers);
           }
@@ -1407,6 +1475,9 @@ class DownloadJob extends EventEmitter {
           this._activeHedges = 0;
           this.etaSeconds = 0;
           this._releaseReservedPath();
+          if (ev.protocol) this.transportProtocol = ev.protocol;
+          if (typeof ev.retryEvents === 'number') this.retryEvents = ev.retryEvents;
+          if (typeof ev.lastWriteMs === 'number') this.diskWriteLatencyMs = ev.lastWriteMs;
           if (ev.autoCongested) this._noteAutoCongestion();
           this._autoVerifiedConnections = ev.autoVerifiedConnections || 0;
           this.engineUsed = 'go';
@@ -2437,6 +2508,7 @@ class DownloadJob extends EventEmitter {
       this._rootIsPublic = this._detectRootIsPublic(targetUrl);
     }
     const safeParsed = await this._assertSubresourceSafe(targetUrl);
+    await this._waitForOrigin(targetUrl, epoch);
     if (epoch !== this._runEpoch || this.status === 'canceled') {
       throw new Error('Probe aborted');
     }
@@ -2585,37 +2657,11 @@ class DownloadJob extends EventEmitter {
         }
 
         if ((code === 429 || code === 503) && rateRetryCount < 3) {
-          const raRaw = res.headers['retry-after'];
+          const waitMs = retryDelay(res.headers['retry-after'], 500 * (rateRetryCount + 1));
+          this.retryEvents = (this.retryEvents || 0) + 1;
           res.resume();
-          let waitMs = 500 * (rateRetryCount + 1);
-          if (raRaw) {
-            const sec = parseInt(String(raRaw).trim(), 10);
-            if (!Number.isNaN(sec) && sec > 0) {
-              waitMs = sec * 1000;
-            } else {
-              const dt = Date.parse(String(raRaw));
-              if (Number.isFinite(dt) && dt > Date.now()) waitMs = dt - Date.now();
-            }
-          }
-          waitMs = Math.max(250, Math.min(5000, waitMs));
-          new Promise((resSleep) => {
-            let done = false;
-            const cancelFn = () => {
-              if (done) return;
-              done = true;
-              clearTimeout(t);
-              this._probeSleepCancels.delete(cancelFn);
-              resSleep(false);
-            };
-            const t = setTimeout(() => {
-              if (done) return;
-              done = true;
-              this._probeSleepCancels.delete(cancelFn);
-              resSleep(true);
-            }, waitMs);
-            t.unref?.();
-            this._probeSleepCancels.add(cancelFn);
-          }).then((ok) => {
+          this._recordOriginCooldown(targetUrl, Date.now() + waitMs);
+          this._sleepForProbe(waitMs).then((ok) => {
             if (!ok || epoch !== this._runEpoch || this.status === 'canceled') {
               return reject(new Error('Probe aborted'));
             }
@@ -3039,12 +3085,13 @@ class DownloadJob extends EventEmitter {
     if (this.status !== 'downloading') return;
 
     const now = Date.now();
-    if (now < this._rateLimitUntil) {
+    const cooldownUntil = Math.max(this._rateLimitUntil, this.getOriginCooldown?.(this.finalUrl || this.url) || 0);
+    if (now < cooldownUntil) {
       if (!this._rateLimitTimer) {
         this._rateLimitTimer = setTimeout(() => {
           this._rateLimitTimer = null;
           if (this.status === 'downloading') this._scheduleWorkers();
-        }, Math.max(50, this._rateLimitUntil - now));
+        }, Math.max(50, cooldownUntil - now));
       }
       return;
     }
@@ -3298,6 +3345,7 @@ class DownloadJob extends EventEmitter {
               seg.committed = flushedEnd;
             }
             const writeMs = Date.now() - writeStart;
+            this.diskWriteLatencyMs = writeMs;
             this._ewmaWriteMs = this._ewmaWriteMs ? (this._ewmaWriteMs * 0.8 + writeMs * 0.2) : writeMs;
           }
         } catch (err) {
@@ -3538,13 +3586,11 @@ class DownloadJob extends EventEmitter {
         try { req.destroy(); } catch {}
         const err = new Error(`HTTP ${code}`);
         err.statusCode = code;
-        if (retryAfterRaw) {
-          const sec = parseInt(String(retryAfterRaw), 10);
-          if (!Number.isNaN(sec) && sec > 0) err.retryAfterMs = Math.min(15000, sec * 1000);
-        }
+        if (retryAfterRaw) err.retryAfterMs = retryDelay(retryAfterRaw, 0);
         failEarly(err);
         return;
       }
+      this.transportProtocol = res.httpVersion || this.transportProtocol;
       if (this.status !== 'downloading' || seg.status !== 'downloading') {
         try { res.destroy(); } catch {}
         try { req.destroy(); } catch {}
@@ -3737,6 +3783,7 @@ class DownloadJob extends EventEmitter {
     }
 
     seg.retries = (seg.retries || 0) + 1;
+    this.retryEvents = (this.retryEvents || 0) + 1;
     seg.speedBps = 0;
 
     const code = err && err.statusCode;
@@ -3755,10 +3802,11 @@ class DownloadJob extends EventEmitter {
       }
       const cooldown = (err && err.retryAfterMs) || Math.min(5000, 1000 * Math.min(seg.retries, 5));
       this._rateLimitUntil = Math.max(this._rateLimitUntil, Date.now() + cooldown);
+      this._recordOriginCooldown(this.finalUrl || this.url, this._rateLimitUntil);
     }
 
     // Track consecutive zero-progress failures; max 30/45 avoids killing large downloads on transient Wi-Fi/ISP hiccups
-    const maxRetries = (err && err.fatalRangeError) ? Math.max(0, (this.cdnIps.length || 1) - 1) : (isRateLimited ? 45 : 30);
+    const maxRetries = isStorageError(msg) ? 0 : (err && err.fatalRangeError) ? Math.max(0, (this.cdnIps.length || 1) - 1) : (isRateLimited ? 45 : 30);
     if (seg.retries > maxRetries) {
       this.status = 'error';
       this.error = `Segment #${seg.id} failed after ${maxRetries} retries: ${msg}`;
@@ -3826,10 +3874,11 @@ class DownloadJob extends EventEmitter {
       this.connectionReason = cap < this._targetMaxConnections ? 'shared-budget' : 'connection-cap';
       return;
     }
+    const strongScaling = sample.baseline > 0 && rate >= sample.baseline * 1.5 && count <= 32 && this.activeWorkers.size >= count;
     sample.baseline = rate;
     sample.previous = count;
-    this.effectiveMaxConnections = Math.min(cap, count < 32 ? count * 2 : count + Math.ceil(count / 2));
-    this.connectionReason = 'measuring';
+    this.effectiveMaxConnections = Math.min(cap, strongScaling ? count * 3 : count < 32 ? count * 2 : count + Math.ceil(count / 2));
+    this.connectionReason = strongScaling ? 'parallel-scaling' : 'measuring';
   }
 
   _startTelemetryLoop() {
@@ -3896,9 +3945,10 @@ class DownloadJob extends EventEmitter {
 
       // Time-based AIMD slow-start recovery: recover +2 connections every 5s of clean streaming
       const targetCap = this._targetMaxConnections || this.maxConnections;
-      if (this.autoMax && now >= (this._rateLimitUntil || 0)) {
+      const cooldown = Math.max(this._rateLimitUntil || 0, this.getOriginCooldown?.(this.finalUrl || this.url) || 0);
+      if (this.autoMax && now >= cooldown) {
         this._tuneAutoMax(now);
-      } else if (!this.autoMax && this.effectiveMaxConnections < targetCap && now >= (this._rateLimitUntil || 0)) {
+      } else if (!this.autoMax && this.effectiveMaxConnections < targetCap && now >= cooldown) {
         if (now - (this._lastCongestionAt || 0) >= 5000 && now - (this._lastAimdStepAt || 0) >= 5000) {
           this._lastAimdStepAt = now;
           this.effectiveMaxConnections = Math.min(targetCap, this.effectiveMaxConnections + 2);
